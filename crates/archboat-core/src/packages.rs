@@ -484,6 +484,13 @@ pub fn install_pacman(
     check_free_disk_gate(&docker_root_dir(), EST_PACKAGE_OP_BYTES)?;
     docker_exec_inherit(&cfg.container_name, &args)?;
     let manifest = sync_manifest_from_container(paths, cfg)?;
+    let archboat_bin =
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("archboat"));
+    let mut cfg_mut = Config::load_or_default(&paths.config_file).unwrap_or_else(|_| cfg.clone());
+    if cfg_mut.container_name != cfg.container_name {
+        cfg_mut.container_name = cfg.container_name.clone();
+    }
+    let _ = crate::desktop::sync_package_owned_apps(paths, &mut cfg_mut, pkgs, &archboat_bin);
     let _ = append_log(
         &paths.logs_dir,
         "INFO",
@@ -501,6 +508,11 @@ pub fn remove_pacman(
     let args = build_pacman_remove_args(pkgs)?;
     docker_exec_inherit(&cfg.container_name, &args)?;
     let manifest = sync_manifest_from_container(paths, cfg)?;
+    let mut cfg_mut = Config::load_or_default(&paths.config_file).unwrap_or_else(|_| cfg.clone());
+    if cfg_mut.container_name != cfg.container_name {
+        cfg_mut.container_name = cfg.container_name.clone();
+    }
+    let _ = crate::desktop::cleanup_removed_exported_apps(paths, &mut cfg_mut);
     let _ = append_log(
         &paths.logs_dir,
         "INFO",
@@ -679,6 +691,18 @@ pub fn build_reviewed_aur(
     docker_exec_inherit(&cfg.container_name, &makepkg_cmd)?;
 
     let manifest = sync_manifest_from_container(paths, cfg)?;
+    let archboat_bin =
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("archboat"));
+    let mut cfg_mut = Config::load_or_default(&paths.config_file).unwrap_or_else(|_| cfg.clone());
+    if cfg_mut.container_name != cfg.container_name {
+        cfg_mut.container_name = cfg.container_name.clone();
+    }
+    let _ = crate::desktop::sync_package_owned_apps(
+        paths,
+        &mut cfg_mut,
+        std::slice::from_ref(&preview.pkgname),
+        &archboat_bin,
+    );
     let _ = append_log(
         &paths.logs_dir,
         "INFO",

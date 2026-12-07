@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use archboat_core::autostart;
 use archboat_core::config::{Config, Paths};
+use archboat_core::desktop;
 use archboat_core::doctor::{run_checks, CheckStatus, DoctorReport};
 use archboat_core::lifecycle::{
     self, CreateOptions, LifecycleStatus, StartOptions, UpdateOptions,
@@ -97,6 +98,19 @@ enum Commands {
         #[command(subcommand)]
         action: PkgAction,
     },
+    /// Manage exported container GUI applications
+    App {
+        #[command(subcommand)]
+        action: AppAction,
+    },
+    /// Launch an exported container application headlessly from host desktop menus
+    Launch {
+        app_id: String,
+        #[arg(long)]
+        prime: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// View recent ArchBoat logs
     Logs {
         #[arg(long, default_value_t = 50)]
@@ -137,6 +151,18 @@ enum PkgAction {
     Sync,
     /// Restore pacman packages from packages.toml and prompt to review pending AUR packages
     Restore,
+}
+
+#[derive(Debug, Subcommand)]
+enum AppAction {
+    /// List GUI applications discovered inside the container
+    List,
+    /// Export an app to ~/.local/share/applications/archboat-<app-id>.desktop
+    Export { app_id: String },
+    /// Unexport a managed app and record opt-out in config.toml
+    Unexport { app_id: String },
+    /// Sync exported apps against installed container apps and cleanup removed entries
+    Sync,
 }
 
 fn format_doctor_report(report: &DoctorReport) -> String {
@@ -518,6 +544,24 @@ fn run_cli(cli: Cli) -> ExitCode {
             }
         }
         Commands::Pkg { action } => handle_pkg_action(&paths, &cfg, action),
+        Commands::App { action } => handle_app_action(&paths, &mut cfg, action),
+        Commands::Launch {
+            app_id,
+            prime,
+            args,
+        } => {
+            let opts = StartOptions {
+                headless_menu: true,
+                ..Default::default()
+            };
+            match desktop::launch_app(&paths, &cfg, &app_id, prime, &args, &opts) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Error launching '{app_id}': {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Logs { lines } => match read_recent_logs(&paths.logs_dir, lines) {
             Ok(items) => {
                 for line in items {
@@ -623,6 +667,76 @@ fn write_stdout_line(line: &str) -> io::Result<bool> {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+fn handle_app_action(paths: &Paths, cfg: &mut Config, action: AppAction) -> ExitCode {
+    if let Err(code) = ensure_running_for_pkg(paths, cfg) {
+        return code;
+    }
+    let archboat_bin =
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("archboat"));
+    match action {
+        AppAction::List => match desktop::list_container_apps(paths, cfg) {
+            Ok(apps) => {
+                for app in apps {
+                    let status = if app.exported { "[exported]" } else { "[not exported]" };
+                    let prime = if app.prime { " [prime]" } else { "" };
+                    if !matches!(
+                        write_stdout_line(&format!(
+                            "{} — {} {}{}",
+                            app.app_id, app.entry.name, status, prime
+                        )),
+                        Ok(true)
+                    ) {
+                        break;
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error listing apps: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        AppAction::Export { app_id } => match desktop::export_app(paths, cfg, &app_id, &archboat_bin) {
+            Ok(path) => {
+                println!("Exported '{app_id}' to {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error exporting '{app_id}': {e}");
+                ExitCode::FAILURE
+            }
+        },
+        AppAction::Unexport { app_id } => match desktop::unexport_app(paths, cfg, &app_id) {
+            Ok(removed) => {
+                if removed {
+                    println!("Unexported '{app_id}'.");
+                } else {
+                    println!("No managed desktop entry found for '{app_id}'; opted out of auto-export.");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error unexporting '{app_id}': {e}");
+                ExitCode::FAILURE
+            }
+        },
+        AppAction::Sync => match desktop::cleanup_removed_exported_apps(paths, cfg) {
+            Ok(removed) => {
+                if removed.is_empty() {
+                    println!("Exported apps are up to date.");
+                } else {
+                    println!("Removed stale exported apps: {}", removed.join(", "));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error syncing exported apps: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -961,5 +1075,26 @@ mod tests {
                 action: PkgAction::AurInspect { .. }
             }
         ));
+    }
+
+    #[test]
+    fn test_cli_parses_app_and_launch_subcommands() {
+        let exp = Cli::try_parse_from(["archboat", "app", "export", "feh"]).unwrap();
+        assert!(matches!(
+            exp.command,
+            Commands::App {
+                action: AppAction::Export { .. }
+            }
+        ));
+
+        let launch = Cli::try_parse_from(["archboat", "launch", "feh", "--prime", "--", "/tmp/a.png"]).unwrap();
+        match launch.command {
+            Commands::Launch { app_id, prime, args } => {
+                assert_eq!(app_id, "feh");
+                assert!(prime);
+                assert_eq!(args, vec!["/tmp/a.png"]);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 }

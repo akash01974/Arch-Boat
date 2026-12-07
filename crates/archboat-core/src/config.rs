@@ -16,6 +16,7 @@ pub struct Paths {
     pub xauth_dir: PathBuf,
     pub icons_dir: PathBuf,
     pub logs_dir: PathBuf,
+    pub applications_dir: PathBuf,
 }
 
 impl Paths {
@@ -29,6 +30,7 @@ impl Paths {
             xauth_dir: data_dir.join("x"),
             icons_dir: data_dir.join("icons"),
             logs_dir: data_dir.join("logs"),
+            applications_dir: data_root.join("applications"),
             config_dir,
             data_dir,
         }

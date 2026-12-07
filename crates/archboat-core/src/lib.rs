@@ -1,10 +1,12 @@
 pub mod autostart;
 pub mod config;
+pub mod desktop;
 pub mod docker;
 pub mod doctor;
 pub mod error;
 pub mod lifecycle;
 pub mod logs;
+pub mod notify;
 pub mod packages;
 pub mod session;
 

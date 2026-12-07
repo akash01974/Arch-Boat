@@ -1,0 +1,1058 @@
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Config, Paths};
+use crate::docker::DockerCli;
+use crate::lifecycle::{exec_in_container, StartOptions};
+use crate::logs::append_log;
+use crate::notify::notify_launch_failure;
+use crate::{ArchBoatError, Result};
+
+/// Allowed container icon root directories (after `realpath -e`).
+pub const ALLOWED_ICON_ROOTS: &[&str] = &[
+    "/usr/share/icons/",
+    "/usr/share/pixmaps/",
+    "/home/dev/.local/share/icons/",
+];
+
+/// Maximum icon file size accepted from container (5 MiB).
+pub const MAX_ICON_BYTES: usize = 5 * 1024 * 1024;
+
+/// Supported host icon extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IconExt {
+    Png,
+    Svg,
+    Xpm,
+}
+
+impl IconExt {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IconExt::Png => "png",
+            IconExt::Svg => "svg",
+            IconExt::Xpm => "xpm",
+        }
+    }
+}
+
+/// Parsed FreeDesktop `[Desktop Entry]` fields needed for safe export and launch.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DesktopEntry {
+    pub entry_type: String,
+    pub name: String,
+    pub generic_name: Option<String>,
+    pub comment: Option<String>,
+    pub exec: String,
+    pub icon: Option<String>,
+    pub categories: Option<String>,
+    pub startup_wm_class: Option<String>,
+    pub mime_type: Option<String>,
+    pub no_display: bool,
+    pub hidden: bool,
+    pub terminal: bool,
+}
+
+/// Parsed `Exec` command + arguments (never executed through `sh -c`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecSpec {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Discovered container desktop application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerApp {
+    pub app_id: String,
+    pub container_desktop_path: String,
+    pub entry: DesktopEntry,
+    pub exported: bool,
+    pub prime: bool,
+}
+
+fn invalid_desktop(reason: impl Into<String>) -> ArchBoatError {
+    ArchBoatError::InvalidDesktopEntry {
+        reason: reason.into(),
+    }
+}
+
+/// Validate and normalize an `app-id` to `^[a-z0-9][a-z0-9._-]{0,63}$` (rejecting `/`, `..`,
+/// leading `.`/`-`, empty strings, `>64` chars, whitespace, and disallowed punctuation).
+pub fn sanitize_app_id(raw: &str) -> Result<String> {
+    let trimmed = raw.strip_suffix(".desktop").unwrap_or(raw);
+    if trimmed.is_empty() {
+        return Err(invalid_desktop("app-id cannot be empty"));
+    }
+    if trimmed.len() > 64 {
+        return Err(invalid_desktop("app-id exceeds 64 characters"));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(invalid_desktop(format!(
+            "app-id '{raw}' contains disallowed path characters"
+        )));
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let mut chars = normalized.chars();
+    let Some(first) = chars.next() else {
+        return Err(invalid_desktop("app-id cannot be empty"));
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(invalid_desktop(format!(
+            "app-id '{raw}' must start with [a-z0-9]"
+        )));
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(invalid_desktop(format!(
+            "app-id '{raw}' contains disallowed characters"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Reject `\n`, `\r`, `\0`, and any ASCII control character in a `.desktop` field value.
+pub fn validate_desktop_field<'a>(key: &str, val: &'a str) -> Result<&'a str> {
+    if val
+        .chars()
+        .any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_control())
+    {
+        return Err(invalid_desktop(format!(
+            "field '{key}' contains newline, NUL, or control characters"
+        )));
+    }
+    Ok(val)
+}
+
+/// Validate every exported field of a [`DesktopEntry`].
+pub fn validate_desktop_entry(entry: &DesktopEntry) -> Result<()> {
+    validate_desktop_field("Type", &entry.entry_type)?;
+    validate_desktop_field("Name", &entry.name)?;
+    validate_desktop_field("Exec", &entry.exec)?;
+    if let Some(v) = &entry.generic_name {
+        validate_desktop_field("GenericName", v)?;
+    }
+    if let Some(v) = &entry.comment {
+        validate_desktop_field("Comment", v)?;
+    }
+    if let Some(v) = &entry.icon {
+        validate_desktop_field("Icon", v)?;
+    }
+    if let Some(v) = &entry.categories {
+        validate_desktop_field("Categories", v)?;
+    }
+    if let Some(v) = &entry.startup_wm_class {
+        validate_desktop_field("StartupWMClass", v)?;
+    }
+    if let Some(v) = &entry.mime_type {
+        validate_desktop_field("MimeType", v)?;
+    }
+    if entry.name.trim().is_empty() {
+        return Err(invalid_desktop("Desktop Entry missing Name"));
+    }
+    if entry.exec.trim().is_empty() {
+        return Err(invalid_desktop("Desktop Entry missing Exec"));
+    }
+    Ok(())
+}
+
+/// Parse a FreeDesktop `[Desktop Entry]` file in pure Rust, validating every field against
+/// newline/NUL/control-character injection.
+pub fn parse_desktop_entry(content: &str) -> Result<DesktopEntry> {
+    if content.contains('\0') {
+        return Err(invalid_desktop("desktop entry contains NUL byte"));
+    }
+    let mut in_desktop_entry = false;
+    let mut found_section = false;
+    let mut entry = DesktopEntry::default();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.chars().any(|c| c.is_control()) {
+            return Err(invalid_desktop(
+                "desktop entry line contains control characters",
+            ));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed == "[Desktop Entry]" {
+                in_desktop_entry = true;
+                found_section = true;
+            } else {
+                in_desktop_entry = false;
+            }
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        validate_desktop_field(key, val)?;
+
+        match key {
+            "Type" => entry.entry_type = val.to_string(),
+            "Name" => entry.name = val.to_string(),
+            "GenericName" => entry.generic_name = Some(val.to_string()),
+            "Comment" => entry.comment = Some(val.to_string()),
+            "Exec" => entry.exec = val.to_string(),
+            "Icon" => entry.icon = Some(val.to_string()),
+            "Categories" => entry.categories = Some(val.to_string()),
+            "StartupWMClass" => entry.startup_wm_class = Some(val.to_string()),
+            "MimeType" => entry.mime_type = Some(val.to_string()),
+            "NoDisplay" => entry.no_display = val.eq_ignore_ascii_case("true"),
+            "Hidden" => entry.hidden = val.eq_ignore_ascii_case("true"),
+            "Terminal" => entry.terminal = val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    if !found_section {
+        return Err(invalid_desktop("missing [Desktop Entry] header"));
+    }
+    validate_desktop_entry(&entry)?;
+    Ok(entry)
+}
+
+fn strip_field_codes_from_token(tok: &str) -> Option<String> {
+    // Replace `%%` with a placeholder while stripping single `%X` field codes.
+    let mut out = String::with_capacity(tok.len());
+    let mut chars = tok.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.peek().copied() {
+                Some('%') => {
+                    chars.next();
+                    out.push('%');
+                }
+                Some(code) if matches!(code, 'u' | 'U' | 'f' | 'F' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm') => {
+                    chars.next();
+                    // If preceded immediately by `=` (e.g. `--flag=%U`), trim that `=`.
+                    if out.ends_with('=') {
+                        out.pop();
+                    }
+                }
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Parse a FreeDesktop `Exec` string into discrete `program` + `args` per Desktop Entry quoting
+/// rules, stripping field codes (`%u`, `%U`, `%f`, `%F`, `%i`, `%c`, `%k`) without invoking `sh`.
+pub fn parse_exec_tokens(exec: &str) -> Result<ExecSpec> {
+    validate_desktop_field("Exec", exec)?;
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut chars = exec.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => {
+                    in_quotes = false;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        return Err(invalid_desktop("dangling backslash in Exec"));
+                    }
+                }
+                other => current.push(other),
+            }
+        } else {
+            match c {
+                '"' => {
+                    in_quotes = true;
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        return Err(invalid_desktop("dangling backslash in Exec"));
+                    }
+                }
+                other => {
+                    in_token = true;
+                    current.push(other);
+                }
+            }
+        }
+    }
+    if in_quotes {
+        return Err(invalid_desktop("unterminated quote in Exec"));
+    }
+    if in_token {
+        tokens.push(current);
+    }
+
+    let cleaned: Vec<String> = tokens
+        .into_iter()
+        .filter_map(|t| strip_field_codes_from_token(&t))
+        .collect();
+
+    let Some((program, args)) = cleaned.split_first() else {
+        return Err(invalid_desktop("Exec resolved to empty command"));
+    };
+
+    Ok(ExecSpec {
+        program: program.clone(),
+        args: args.to_vec(),
+    })
+}
+
+/// Render a managed host `.desktop` file invoking `<archboat_bin> launch <app_id> [--prime] %U`.
+pub fn render_host_desktop_entry(
+    app_id: &str,
+    entry: &DesktopEntry,
+    archboat_bin: &Path,
+    host_icon: Option<&Path>,
+    prime: bool,
+) -> Result<String> {
+    let clean_id = sanitize_app_id(app_id)?;
+    validate_desktop_entry(entry)?;
+    let bin_str = archboat_bin.to_string_lossy();
+    validate_desktop_field("archboat_bin", &bin_str)?;
+
+    let mut out = String::new();
+    out.push_str("[Desktop Entry]\n");
+    out.push_str("Type=Application\n");
+    out.push_str(&format!("Name={} (ArchBoat)\n", entry.name));
+    if let Some(gn) = &entry.generic_name {
+        out.push_str(&format!("GenericName={gn}\n"));
+    }
+    if let Some(comment) = &entry.comment {
+        out.push_str(&format!("Comment={comment}\n"));
+    }
+    if let Some(icon_path) = host_icon {
+        let icon_str = icon_path.to_string_lossy();
+        validate_desktop_field("Icon", &icon_str)?;
+        out.push_str(&format!("Icon={icon_str}\n"));
+    }
+    let prime_flag = if prime { " --prime" } else { "" };
+    out.push_str(&format!("Exec={bin_str} launch {clean_id}{prime_flag} %U\n"));
+    if let Some(cats) = &entry.categories {
+        out.push_str(&format!("Categories={cats}\n"));
+    }
+    if let Some(wm) = &entry.startup_wm_class {
+        out.push_str(&format!("StartupWMClass={wm}\n"));
+    }
+    if let Some(mime) = &entry.mime_type {
+        out.push_str(&format!("MimeType={mime}\n"));
+    }
+    out.push_str(&format!(
+        "Terminal={}\n",
+        if entry.terminal { "true" } else { "false" }
+    ));
+    out.push_str("X-ArchBoat-Managed=true\n");
+    out.push_str(&format!("X-ArchBoat-AppId={clean_id}\n"));
+    Ok(out)
+}
+
+/// Validate a resolved (`realpath -e`) container icon path against allowed icon roots and
+/// supported image extensions (`.png`, `.svg`, `.xpm`).
+pub fn validate_container_icon_candidate(resolved_path: &str) -> Result<IconExt> {
+    validate_desktop_field("IconPath", resolved_path)?;
+    if !resolved_path.starts_with('/') || resolved_path.contains("..") {
+        return Err(invalid_desktop(format!(
+            "icon path '{resolved_path}' is not canonical or escapes root"
+        )));
+    }
+    if !ALLOWED_ICON_ROOTS
+        .iter()
+        .any(|root| resolved_path.starts_with(root))
+    {
+        return Err(invalid_desktop(format!(
+            "icon path '{resolved_path}' is outside allowed icon roots"
+        )));
+    }
+    let lower = resolved_path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        Ok(IconExt::Png)
+    } else if lower.ends_with(".svg") {
+        Ok(IconExt::Svg)
+    } else if lower.ends_with(".xpm") {
+        Ok(IconExt::Xpm)
+    } else {
+        Err(invalid_desktop(format!(
+            "unsupported icon extension for '{resolved_path}' (expected .png, .svg, or .xpm)"
+        )))
+    }
+}
+
+/// Write verified icon bytes to `<icons_dir>/<app_id>.<ext>` without following symlinks
+/// (`O_NOFOLLOW` + atomic rename).
+pub fn write_icon_bytes_safely(
+    icons_dir: &Path,
+    app_id: &str,
+    ext: IconExt,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    let clean_id = sanitize_app_id(app_id)?;
+    if bytes.len() > MAX_ICON_BYTES {
+        return Err(invalid_desktop(format!(
+            "icon exceeds {} byte limit",
+            MAX_ICON_BYTES
+        )));
+    }
+    fs::create_dir_all(icons_dir).map_err(|source| ArchBoatError::Io {
+        path: icons_dir.to_path_buf(),
+        source,
+    })?;
+
+    let dest = icons_dir.join(format!("{clean_id}.{}", ext.as_str()));
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(invalid_desktop(format!(
+                "refusing to overwrite symlinked icon target {}",
+                dest.display()
+            )));
+        }
+    }
+
+    let tmp_path = icons_dir.join(format!(".{clean_id}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
+            .map_err(|source| ArchBoatError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        f.write_all(bytes).map_err(|source| ArchBoatError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    }
+    fs::rename(&tmp_path, &dest).map_err(|source| ArchBoatError::Io {
+        path: dest.clone(),
+        source,
+    })?;
+    Ok(dest)
+}
+
+/// Resolve and stream an icon from inside `container` without `docker cp -L`.
+pub fn copy_icon_safely(
+    container: &str,
+    icon_spec: &str,
+    icons_dir: &Path,
+    app_id: &str,
+) -> Result<Option<PathBuf>> {
+    validate_desktop_field("Icon", icon_spec)?;
+    let trimmed = icon_spec.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let resolved = if trimmed.starts_with('/') {
+        let out = Command::new("docker")
+            .args(["exec", container, "realpath", "-e", "--", trimmed])
+            .output()
+            .map_err(|e| ArchBoatError::DockerCommand {
+                command: "realpath".to_string(),
+                message: e.to_string(),
+            })?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    } else {
+        // Search standard icon paths inside container without shell interpolation of icon_spec.
+        let script = r#"
+name="$1"
+for base in /home/dev/.local/share/icons/hicolor /usr/share/icons/hicolor /usr/share/icons; do
+  for ext in svg png xpm; do
+    p=$(find "$base" -maxdepth 4 \( -type f -o -type l \) -name "$name.$ext" 2>/dev/null | head -n 1)
+    if [ -n "$p" ]; then realpath -e "$p" && exit 0; fi
+  done
+done
+for ext in svg png xpm; do
+  if [ -e "/usr/share/pixmaps/$name.$ext" ]; then realpath -e "/usr/share/pixmaps/$name.$ext" && exit 0; fi
+done
+exit 1
+"#;
+        let out = Command::new("docker")
+            .args(["exec", container, "sh", "-c", script, "archboat-icon", trimmed])
+            .output()
+            .map_err(|e| ArchBoatError::DockerCommand {
+                command: "find-icon".to_string(),
+                message: e.to_string(),
+            })?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let ext = validate_container_icon_candidate(&resolved)?;
+
+    // Verify regular file and size <= MAX_ICON_BYTES inside container before streaming bytes.
+    let stat_out = DockerCli::run_capture(&[
+        "exec".to_string(),
+        container.to_string(),
+        "stat".to_string(),
+        "-c".to_string(),
+        "%F:%s".to_string(),
+        resolved.clone(),
+    ])?;
+    let stat_trimmed = stat_out.trim();
+    let Some((ftype, size_str)) = stat_trimmed.split_once(':') else {
+        return Err(invalid_desktop("unexpected stat output for icon"));
+    };
+    if ftype != "regular file" {
+        return Err(invalid_desktop(format!(
+            "container icon '{resolved}' is not a regular file ({ftype})"
+        )));
+    }
+    let size: usize = size_str
+        .parse()
+        .map_err(|_| invalid_desktop("invalid icon byte size"))?;
+    if size > MAX_ICON_BYTES {
+        return Err(invalid_desktop(format!(
+            "container icon '{resolved}' ({size} bytes) exceeds 5 MiB limit"
+        )));
+    }
+
+    let bytes_out = Command::new("docker")
+        .args(["exec", container, "cat", "--", &resolved])
+        .output()
+        .map_err(|e| ArchBoatError::DockerCommand {
+            command: "cat-icon".to_string(),
+            message: e.to_string(),
+        })?;
+    if !bytes_out.status.success() {
+        return Err(ArchBoatError::DockerCommand {
+            command: "cat-icon".to_string(),
+            message: String::from_utf8_lossy(&bytes_out.stderr).trim().to_string(),
+        });
+    }
+
+    let written = write_icon_bytes_safely(icons_dir, app_id, ext, &bytes_out.stdout)?;
+    Ok(Some(written))
+}
+
+/// Remove a managed `archboat-<app_id>.desktop` file and its cached icon, ONLY if the desktop
+/// file matches `archboat-*.desktop` and contains `X-ArchBoat-Managed=true`.
+pub fn remove_managed_host_desktop(
+    applications_dir: &Path,
+    icons_dir: &Path,
+    app_id: &str,
+) -> Result<bool> {
+    let clean_id = sanitize_app_id(app_id)?;
+    let filename = format!("archboat-{clean_id}.desktop");
+    let desktop_path = applications_dir.join(&filename);
+    if !desktop_path.exists() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(&desktop_path).map_err(|source| ArchBoatError::Io {
+        path: desktop_path.clone(),
+        source,
+    })?;
+    let is_managed = content
+        .lines()
+        .any(|line| line.trim() == "X-ArchBoat-Managed=true");
+    if !is_managed {
+        return Ok(false);
+    }
+
+    fs::remove_file(&desktop_path).map_err(|source| ArchBoatError::Io {
+        path: desktop_path,
+        source,
+    })?;
+    for ext in ["png", "svg", "xpm"] {
+        let icon = icons_dir.join(format!("{clean_id}.{ext}"));
+        if icon.exists() {
+            let _ = fs::remove_file(icon);
+        }
+    }
+    Ok(true)
+}
+
+fn refresh_desktop_db(applications_dir: &Path) {
+    let _ = Command::new("update-desktop-database")
+        .arg(applications_dir)
+        .status();
+}
+
+fn list_container_desktop_paths(container: &str) -> Result<Vec<String>> {
+    let script = r#"
+for d in /usr/share/applications /home/dev/.local/share/applications; do
+  [ -d "$d" ] && find "$d" -maxdepth 2 -type f -name '*.desktop' 2>/dev/null
+done | sort -u
+"#;
+    let out = DockerCli::run_capture(&[
+        "exec".to_string(),
+        container.to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        script.to_string(),
+    ])?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect())
+}
+
+fn read_container_desktop_file(container: &str, path: &str) -> Result<DesktopEntry> {
+    let content = DockerCli::run_capture(&[
+        "exec".to_string(),
+        container.to_string(),
+        "cat".to_string(),
+        "--".to_string(),
+        path.to_string(),
+    ])?;
+    parse_desktop_entry(&content)
+}
+
+fn app_id_from_desktop_path(path: &str) -> Result<String> {
+    let base = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| invalid_desktop(format!("invalid desktop path '{path}'")))?;
+    sanitize_app_id(base)
+}
+
+/// Discover GUI applications inside the running container.
+pub fn list_container_apps(paths: &Paths, cfg: &Config) -> Result<Vec<ContainerApp>> {
+    let desktop_paths = list_container_desktop_paths(&cfg.container_name)?;
+    let mut apps = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for path in desktop_paths {
+        let Ok(app_id) = app_id_from_desktop_path(&path) else {
+            continue;
+        };
+        if !seen_ids.insert(app_id.clone()) {
+            continue;
+        }
+        let Ok(entry) = read_container_desktop_file(&cfg.container_name, &path) else {
+            continue;
+        };
+        if entry.entry_type != "Application" || entry.no_display || entry.hidden {
+            continue;
+        }
+        let exported = paths
+            .applications_dir
+            .join(format!("archboat-{app_id}.desktop"))
+            .exists();
+        let prime = cfg.prime_apps.get(&app_id).copied().unwrap_or(false);
+        apps.push(ContainerApp {
+            app_id,
+            container_desktop_path: path,
+            entry,
+            exported,
+            prime,
+        });
+    }
+    Ok(apps)
+}
+
+fn find_container_app_by_id(
+    paths: &Paths,
+    cfg: &Config,
+    app_id: &str,
+) -> Result<ContainerApp> {
+    let clean_id = sanitize_app_id(app_id)?;
+    let apps = list_container_apps(paths, cfg)?;
+    apps.into_iter()
+        .find(|a| a.app_id == clean_id)
+        .ok_or_else(|| {
+            ArchBoatError::Environment(format!(
+                "App '{clean_id}' not found in container '{}'",
+                cfg.container_name
+            ))
+        })
+}
+
+/// Export a container `.desktop` app to `<applications_dir>/archboat-<app-id>.desktop` and copy
+/// its icon safely into `paths.icons_dir`.
+pub fn export_app(
+    paths: &Paths,
+    cfg: &mut Config,
+    app_id: &str,
+    archboat_bin: &Path,
+) -> Result<PathBuf> {
+    let app = find_container_app_by_id(paths, cfg, app_id)?;
+    let host_icon = match &app.entry.icon {
+        Some(icon_spec) => {
+            copy_icon_safely(&cfg.container_name, icon_spec, &paths.icons_dir, &app.app_id)
+                .unwrap_or(None)
+        }
+        None => None,
+    };
+
+    let rendered = render_host_desktop_entry(
+        &app.app_id,
+        &app.entry,
+        archboat_bin,
+        host_icon.as_deref(),
+        app.prime,
+    )?;
+
+    fs::create_dir_all(&paths.applications_dir).map_err(|source| ArchBoatError::Io {
+        path: paths.applications_dir.clone(),
+        source,
+    })?;
+    let dest = paths
+        .applications_dir
+        .join(format!("archboat-{}.desktop", app.app_id));
+    fs::write(&dest, rendered).map_err(|source| ArchBoatError::Io {
+        path: dest.clone(),
+        source,
+    })?;
+
+    // Validate with `desktop-file-validate` when installed on host.
+    if let Ok(out) = Command::new("desktop-file-validate").arg(&dest).output() {
+        if !out.status.success() {
+            let _ = fs::remove_file(&dest);
+            return Err(invalid_desktop(format!(
+                "desktop-file-validate rejected {}: {}",
+                dest.display(),
+                String::from_utf8_lossy(&out.stdout).trim()
+            )));
+        }
+    }
+    refresh_desktop_db(&paths.applications_dir);
+
+    cfg.unexported_apps.retain(|id| id != &app.app_id);
+    if !cfg.exported_apps.contains(&app.app_id) {
+        cfg.exported_apps.push(app.app_id.clone());
+    }
+    cfg.save(&paths.config_file)?;
+    let _ = append_log(
+        &paths.logs_dir,
+        "INFO",
+        &format!("Exported app '{}' to {}", app.app_id, dest.display()),
+    );
+    Ok(dest)
+}
+
+/// Unexport a managed app and record it in `cfg.unexported_apps` so package sync won't re-add it.
+pub fn unexport_app(paths: &Paths, cfg: &mut Config, app_id: &str) -> Result<bool> {
+    let clean_id = sanitize_app_id(app_id)?;
+    let removed = remove_managed_host_desktop(&paths.applications_dir, &paths.icons_dir, &clean_id)?;
+    if removed {
+        refresh_desktop_db(&paths.applications_dir);
+    }
+    cfg.exported_apps.retain(|id| id != &clean_id);
+    if !cfg.unexported_apps.contains(&clean_id) {
+        cfg.unexported_apps.push(clean_id.clone());
+    }
+    cfg.save(&paths.config_file)?;
+    Ok(removed)
+}
+
+/// Inspect `pacman -Ql -- <pkgs>` inside the container and auto-export `.desktop` files owned by
+/// `pkgs` unless opted out in `cfg.unexported_apps` (`3A`).
+pub fn sync_package_owned_apps(
+    paths: &Paths,
+    cfg: &mut Config,
+    pkgs: &[String],
+    archboat_bin: &Path,
+) -> Result<Vec<String>> {
+    if pkgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cmd = vec!["exec".to_string(), cfg.container_name.clone(), "pacman".to_string(), "-Ql".to_string(), "--".to_string()];
+    cmd.extend(pkgs.iter().cloned());
+    let out = DockerCli::run_capture(&cmd)?;
+
+    let mut exported = Vec::new();
+    for line in out.lines() {
+        let Some((_pkg, file_path)) = line.split_once(' ') else {
+            continue;
+        };
+        let file_path = file_path.trim();
+        if (file_path.starts_with("/usr/share/applications/")
+            || file_path.starts_with("/home/dev/.local/share/applications/"))
+            && file_path.ends_with(".desktop")
+        {
+            if let Ok(app_id) = app_id_from_desktop_path(file_path) {
+                if cfg.unexported_apps.contains(&app_id) {
+                    continue;
+                }
+                if export_app(paths, cfg, &app_id, archboat_bin).is_ok() {
+                    exported.push(app_id);
+                }
+            }
+        }
+    }
+    Ok(exported)
+}
+
+/// Remove exported `.desktop` entries that no longer exist in the container (e.g. after `pkg remove`).
+pub fn cleanup_removed_exported_apps(paths: &Paths, cfg: &mut Config) -> Result<Vec<String>> {
+    let present_ids: BTreeSet<String> = list_container_apps(paths, cfg)?
+        .into_iter()
+        .map(|a| a.app_id)
+        .collect();
+    let mut removed = Vec::new();
+    let tracked = cfg.exported_apps.clone();
+    for app_id in tracked {
+        if !present_ids.contains(&app_id)
+            && remove_managed_host_desktop(&paths.applications_dir, &paths.icons_dir, &app_id)?
+        {
+            cfg.exported_apps.retain(|id| id != &app_id);
+            removed.push(app_id);
+        }
+    }
+    if !removed.is_empty() {
+        refresh_desktop_db(&paths.applications_dir);
+        cfg.save(&paths.config_file)?;
+    }
+    Ok(removed)
+}
+
+/// Remove all `archboat-*.desktop` files in `paths.applications_dir` that carry
+/// `X-ArchBoat-Managed=true`, plus their cached icons (used by `destroy --purge-home`).
+pub fn cleanup_all_managed_host_desktops(paths: &Paths) -> Result<Vec<String>> {
+    if !paths.applications_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(&paths.applications_dir).map_err(|source| ArchBoatError::Io {
+        path: paths.applications_dir.clone(),
+        source,
+    })? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if let Some(stem) = name_str
+            .strip_prefix("archboat-")
+            .and_then(|s| s.strip_suffix(".desktop"))
+        {
+            if let Ok(clean_id) = sanitize_app_id(stem) {
+                if remove_managed_host_desktop(
+                    &paths.applications_dir,
+                    &paths.icons_dir,
+                    &clean_id,
+                )? {
+                    removed.push(clean_id);
+                }
+            }
+        }
+    }
+    if !removed.is_empty() {
+        refresh_desktop_db(&paths.applications_dir);
+    }
+    Ok(removed)
+}
+
+/// Launch an exported app headlessly from a host desktop menu (`archboat launch <app-id>`),
+/// auto-starting the container if stopped and notifying + logging on any failure (`Change 6`).
+pub fn launch_app(
+    paths: &Paths,
+    cfg: &Config,
+    app_id: &str,
+    prime_override: bool,
+    extra_args: &[String],
+    start_opts: &StartOptions,
+) -> Result<()> {
+    let res: Result<()> = (|| {
+        let clean_id = sanitize_app_id(app_id)?;
+        let _ = crate::lifecycle::start(paths, cfg, start_opts)?;
+        let app = find_container_app_by_id(paths, cfg, &clean_id)?;
+        let spec = parse_exec_tokens(&app.entry.exec)?;
+        let use_prime = prime_override || app.prime;
+
+        let mut cmd = Vec::with_capacity(1 + spec.args.len() + extra_args.len());
+        cmd.push(spec.program);
+        cmd.extend(spec.args);
+        cmd.extend(extra_args.iter().cloned());
+
+        let code = exec_in_container(paths, cfg, use_prime, true, start_opts, &cmd)?;
+        if code != 0 {
+            return Err(ArchBoatError::Environment(format!(
+                "container exec exited with status {code}"
+            )));
+        }
+        Ok(())
+    })();
+
+    if let Err(ref err) = res {
+        notify_launch_failure(&paths.logs_dir, app_id, &err.to_string());
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_sanitize_app_id_restricts_to_safe_filename_chars() {
+        assert_eq!(sanitize_app_id("firefox").unwrap(), "firefox");
+        assert_eq!(sanitize_app_id("org.kde.kate").unwrap(), "org.kde.kate");
+        assert_eq!(
+            sanitize_app_id("org.kde.kate.desktop").unwrap(),
+            "org.kde.kate"
+        );
+
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "../evil",
+            "a/b",
+            ".hidden",
+            "-flag",
+            &too_long,
+            "my app",
+            "app;rm",
+        ] {
+            assert!(sanitize_app_id(bad).is_err(), "expected '{bad}' to fail");
+        }
+    }
+
+    #[test]
+    fn test_rejects_newlines_and_nul_in_every_exported_field() {
+        let valid = DesktopEntry {
+            entry_type: "Application".to_string(),
+            name: "Viewer".to_string(),
+            exec: "/usr/bin/feh %F".to_string(),
+            ..Default::default()
+        };
+
+        let mut cases = Vec::new();
+        for mut_fn in [
+            (|e: &mut DesktopEntry| e.name = "Bad\nExec=sh -c evil".to_string()) as fn(&mut DesktopEntry),
+            |e| e.generic_name = Some("App\rName".to_string()),
+            |e| e.comment = Some("Comment\0Nul".to_string()),
+            |e| e.exec = "/bin/true\nIcon=bad".to_string(),
+            |e| e.icon = Some("icon\nName=Evil".to_string()),
+            |e| e.categories = Some("Graphics;\nExec=evil".to_string()),
+            |e| e.startup_wm_class = Some("cls\r".to_string()),
+            |e| e.mime_type = Some("image/png;\0".to_string()),
+        ] {
+            let mut e = valid.clone();
+            mut_fn(&mut e);
+            cases.push(e);
+        }
+
+        for entry in cases {
+            assert!(validate_desktop_entry(&entry).is_err());
+        }
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Bad\0\nExec=/bin/true\n").is_err());
+    }
+
+    #[test]
+    fn test_exec_parsing_handles_quotes_and_field_codes_without_sh() {
+        let spec = parse_exec_tokens(r#""/usr/bin/my app" --flag=%U %i %c %k "arg two""#).unwrap();
+        assert_eq!(spec.program, "/usr/bin/my app");
+        assert_eq!(spec.args, vec!["--flag", "arg two"]);
+    }
+
+    #[test]
+    fn test_render_host_desktop_sets_managed_marker_and_archboat_launch() {
+        let entry = DesktopEntry {
+            entry_type: "Application".to_string(),
+            name: "Feh".to_string(),
+            exec: "feh %F".to_string(),
+            categories: Some("Graphics;".to_string()),
+            ..Default::default()
+        };
+        let rendered = render_host_desktop_entry(
+            "feh",
+            &entry,
+            Path::new("/usr/bin/archboat"),
+            Some(Path::new("/home/user/.local/share/archboat/icons/feh.png")),
+            false,
+        )
+        .unwrap();
+
+        assert!(rendered.contains("Name=Feh (ArchBoat)\n"));
+        assert!(rendered.contains("Exec=/usr/bin/archboat launch feh %U\n"));
+        assert!(rendered.contains("X-ArchBoat-Managed=true\n"));
+        assert!(rendered.contains("X-ArchBoat-AppId=feh\n"));
+    }
+
+    #[test]
+    fn test_icon_path_rejects_symlinks_escaping_icon_roots() {
+        assert_eq!(
+            validate_container_icon_candidate("/usr/share/icons/hicolor/scalable/apps/feh.svg")
+                .unwrap(),
+            IconExt::Svg
+        );
+        assert_eq!(
+            validate_container_icon_candidate("/usr/share/pixmaps/xournalpp.png").unwrap(),
+            IconExt::Png
+        );
+
+        for bad in [
+            "/etc/passwd",
+            "/tmp/runtime/wayland-0",
+            "/usr/share/icons/../../etc/shadow",
+            "/usr/share/icons/app.exe",
+            "relative/icon.png",
+        ] {
+            assert!(
+                validate_container_icon_candidate(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unexport_never_deletes_unmanaged_desktop_file() {
+        let tmp = tempdir().unwrap();
+        let apps = tmp.path().join("applications");
+        let icons = tmp.path().join("icons");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&icons).unwrap();
+
+        let unmanaged = apps.join("archboat-custom.desktop");
+        fs::write(
+            &unmanaged,
+            "[Desktop Entry]\nType=Application\nName=Custom\nExec=/usr/bin/true\n",
+        )
+        .unwrap();
+        let managed = apps.join("archboat-feh.desktop");
+        fs::write(
+            &managed,
+            "[Desktop Entry]\nType=Application\nName=Feh (ArchBoat)\nExec=/usr/bin/archboat launch feh %U\nX-ArchBoat-Managed=true\n",
+        )
+        .unwrap();
+
+        assert!(!remove_managed_host_desktop(&apps, &icons, "custom").unwrap());
+        assert!(unmanaged.exists(), "unmanaged desktop file must not be deleted");
+
+        assert!(remove_managed_host_desktop(&apps, &icons, "feh").unwrap());
+        assert!(!managed.exists(), "managed desktop file should be removed");
+    }
+}

@@ -1253,6 +1253,7 @@ pub fn destroy(
         if fs::symlink_metadata(&wl).is_ok() {
             let _ = fs::remove_file(wl);
         }
+        let _ = crate::desktop::cleanup_all_managed_host_desktops(paths);
     }
     Ok(())
 }

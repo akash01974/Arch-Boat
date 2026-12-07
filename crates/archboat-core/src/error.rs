@@ -54,6 +54,9 @@ pub enum ArchBoatError {
 
     #[error("AUR build declined by user for '{pkgname}'")]
     AurReviewDeclined { pkgname: String },
+
+    #[error("Invalid desktop entry: {reason}")]
+    InvalidDesktopEntry { reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, ArchBoatError>;
