@@ -9,6 +9,7 @@ use archboat_core::lifecycle::{
     self, CreateOptions, LifecycleStatus, StartOptions, UpdateOptions,
 };
 use archboat_core::logs::read_recent_logs;
+use archboat_core::packages::{self, AurPreview, ReviewedApproval};
 use archboat_core::ArchBoatError;
 use clap::{Parser, Subcommand};
 
@@ -91,6 +92,11 @@ enum Commands {
         #[command(subcommand)]
         action: AutostartAction,
     },
+    /// Manage packages inside the ArchBoat container (pacman + reviewed AUR)
+    Pkg {
+        #[command(subcommand)]
+        action: PkgAction,
+    },
     /// View recent ArchBoat logs
     Logs {
         #[arg(long, default_value_t = 50)]
@@ -103,6 +109,34 @@ enum AutostartAction {
     Enable,
     Disable,
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum PkgAction {
+    /// Search official Arch repositories (or AUR with --aur)
+    Search {
+        #[arg(long)]
+        aur: bool,
+        query: String,
+    },
+    /// Install official repo packages (or one reviewed AUR package with --aur)
+    Install {
+        #[arg(long)]
+        aur: bool,
+        #[arg(required = true)]
+        pkgs: Vec<String>,
+    },
+    /// Remove installed packages (-Rns)
+    Remove {
+        #[arg(required = true)]
+        pkgs: Vec<String>,
+    },
+    /// Inspect an AUR package's PKGBUILD, .install script, and dependencies without building
+    AurInspect { pkgname: String },
+    /// Sync packages.toml from the live container's installed packages
+    Sync,
+    /// Restore pacman packages from packages.toml and prompt to review pending AUR packages
+    Restore,
 }
 
 fn format_doctor_report(report: &DoctorReport) -> String {
@@ -483,6 +517,7 @@ fn run_cli(cli: Cli) -> ExitCode {
                 }
             }
         }
+        Commands::Pkg { action } => handle_pkg_action(&paths, &cfg, action),
         Commands::Logs { lines } => match read_recent_logs(&paths.logs_dir, lines) {
             Ok(items) => {
                 for line in items {
@@ -495,6 +530,288 @@ fn run_cli(cli: Cli) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+fn ensure_running_for_pkg(paths: &Paths, cfg: &Config) -> Result<(), ExitCode> {
+    if let Err(e) = lifecycle::start(paths, cfg, &StartOptions::default()) {
+        eprintln!("Error starting container: {e}");
+        return Err(ExitCode::FAILURE);
+    }
+    Ok(())
+}
+
+fn print_aur_preview(preview: &AurPreview) {
+    println!("=== AUR Package Review: {} ===", preview.pkgname);
+    if !preview.dep_report.satisfied_installed.is_empty() {
+        println!(
+            "Satisfied (already installed): {}",
+            preview.dep_report.satisfied_installed.join(", ")
+        );
+    }
+    if !preview.dep_report.available_in_repos.is_empty() {
+        println!(
+            "Available in official repos (incl. virtual provides): {}",
+            preview.dep_report.available_in_repos.join(", ")
+        );
+    }
+    if !preview.dep_report.missing_aur_deps.is_empty() {
+        println!(
+            "MISSING AUR-only dependencies (install/review these first): {}",
+            preview.dep_report.missing_aur_deps.join(", ")
+        );
+    }
+    println!("\n--- PKGBUILD ---\n{}", preview.pkgbuild);
+    if let Some(script) = &preview.install_script {
+        println!("--- .install ---\n{script}");
+    }
+}
+
+fn handle_aur_install_reviewed(paths: &Paths, cfg: &Config, pkgname: &str) -> ExitCode {
+    let preview = match packages::fetch_aur_preview(cfg, pkgname) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Error fetching AUR preview for '{pkgname}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    print_aur_preview(&preview);
+    if !preview.dep_report.missing_aur_deps.is_empty() {
+        eprintln!(
+            "Cannot build '{pkgname}' yet; missing AUR dependencies: {}",
+            preview.dep_report.missing_aur_deps.join(", ")
+        );
+        return ExitCode::FAILURE;
+    }
+    if !io::stdin().is_terminal() {
+        eprintln!(
+            "Error: {}",
+            ArchBoatError::AurReviewDeclined {
+                pkgname: pkgname.to_string(),
+            }
+        );
+        return ExitCode::FAILURE;
+    }
+    let answer = prompt_line("Proceed with makepkg? [y/N]: ");
+    let approved = answer
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("y") || s.eq_ignore_ascii_case("yes"));
+    if !approved {
+        println!("Aborted AUR build for '{pkgname}'.");
+        return ExitCode::FAILURE;
+    }
+    let token = ReviewedApproval::confirm_explicitly();
+    match packages::build_reviewed_aur(paths, cfg, &preview, &token) {
+        Ok(manifest) => {
+            println!(
+                "Installed AUR package '{pkgname}'. Manifest: {} pacman, {} aur.",
+                manifest.pacman.len(),
+                manifest.aur.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Error building '{pkgname}': {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn write_stdout_line(line: &str) -> io::Result<bool> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{line}") {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn handle_pkg_action(paths: &Paths, cfg: &Config, action: PkgAction) -> ExitCode {
+    match action {
+        PkgAction::Search { aur, query } => {
+            if aur {
+                match packages::search_aur(&query) {
+                    Ok(entries) => {
+                        for e in entries {
+                            let ood = if e.out_of_date.is_some() { " [out-of-date]" } else { "" };
+                            if !matches!(
+                                write_stdout_line(&format!(
+                                    "aur/{} {} (votes: {}){}",
+                                    e.name, e.version, e.num_votes, ood
+                                )),
+                                Ok(true)
+                            ) {
+                                break;
+                            }
+                            if !e.description.is_empty()
+                                && !matches!(
+                                    write_stdout_line(&format!("    {}", e.description)),
+                                    Ok(true)
+                                )
+                            {
+                                break;
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("Error searching AUR: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                if let Err(code) = ensure_running_for_pkg(paths, cfg) {
+                    return code;
+                }
+                match packages::search_pacman(cfg, &query) {
+                    Ok(entries) => {
+                        for e in entries {
+                            let inst = if e.installed { " [installed]" } else { "" };
+                            if !matches!(
+                                write_stdout_line(&format!(
+                                    "{}/{} {}{}",
+                                    e.repo, e.name, e.version, inst
+                                )),
+                                Ok(true)
+                            ) {
+                                break;
+                            }
+                            if !e.description.is_empty()
+                                && !matches!(
+                                    write_stdout_line(&format!("    {}", e.description)),
+                                    Ok(true)
+                                )
+                            {
+                                break;
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("Error searching pacman: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        }
+        PkgAction::Install { aur, pkgs } => {
+            if let Err(code) = ensure_running_for_pkg(paths, cfg) {
+                return code;
+            }
+            if aur {
+                if pkgs.len() != 1 {
+                    eprintln!("Error: --aur accepts exactly one package at a time for PKGBUILD review.");
+                    return ExitCode::FAILURE;
+                }
+                return handle_aur_install_reviewed(paths, cfg, &pkgs[0]);
+            }
+            match packages::install_pacman(paths, cfg, &pkgs) {
+                Ok(manifest) => {
+                    println!(
+                        "Installed {}. Manifest: {} pacman, {} aur.",
+                        pkgs.join(", "),
+                        manifest.pacman.len(),
+                        manifest.aur.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error installing packages: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        PkgAction::Remove { pkgs } => {
+            if let Err(code) = ensure_running_for_pkg(paths, cfg) {
+                return code;
+            }
+            match packages::remove_pacman(paths, cfg, &pkgs) {
+                Ok(manifest) => {
+                    println!(
+                        "Removed {}. Manifest: {} pacman, {} aur.",
+                        pkgs.join(", "),
+                        manifest.pacman.len(),
+                        manifest.aur.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error removing packages: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        PkgAction::AurInspect { pkgname } => {
+            if let Err(code) = ensure_running_for_pkg(paths, cfg) {
+                return code;
+            }
+            match packages::fetch_aur_preview(cfg, &pkgname) {
+                Ok(preview) => {
+                    print_aur_preview(&preview);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error inspecting AUR package '{pkgname}': {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        PkgAction::Sync => {
+            if let Err(code) = ensure_running_for_pkg(paths, cfg) {
+                return code;
+            }
+            match packages::sync_manifest_from_container(paths, cfg) {
+                Ok(manifest) => {
+                    println!(
+                        "Synced {}: {} pacman, {} aur.",
+                        paths.packages_file.display(),
+                        manifest.pacman.len(),
+                        manifest.aur.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error syncing package manifest: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        PkgAction::Restore => {
+            if let Err(code) = ensure_running_for_pkg(paths, cfg) {
+                return code;
+            }
+            match packages::restore_pacman(paths, cfg) {
+                Ok(report) => {
+                    if report.restored_pacman.is_empty() {
+                        println!("No pacman packages to restore from {}.", paths.packages_file.display());
+                    } else {
+                        println!("Restored pacman packages: {}", report.restored_pacman.join(", "));
+                    }
+                    if !report.pending_aur.is_empty() {
+                        println!(
+                            "Pending AUR packages requiring PKGBUILD review: {}",
+                            report.pending_aur.join(", ")
+                        );
+                        if io::stdin().is_terminal() {
+                            for pkg in &report.pending_aur {
+                                let ans = prompt_line(&format!("Review AUR package '{pkg}' now? [y/N]: "));
+                                if ans
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("y") || s.eq_ignore_ascii_case("yes"))
+                                {
+                                    let _ = handle_aur_install_reviewed(paths, cfg, pkg);
+                                }
+                            }
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error restoring packages: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
@@ -617,5 +934,32 @@ mod tests {
             has_warnings: false,
         };
         assert_eq!(doctor_exit_code(&failed), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn test_cli_parses_pkg_subcommands() {
+        let s = Cli::try_parse_from(["archboat", "pkg", "search", "--aur", "yay"]).unwrap();
+        assert!(matches!(
+            s.command,
+            Commands::Pkg {
+                action: PkgAction::Search { aur: true, .. }
+            }
+        ));
+
+        let inst = Cli::try_parse_from(["archboat", "pkg", "install", "--aur", "yay-bin"]).unwrap();
+        assert!(matches!(
+            inst.command,
+            Commands::Pkg {
+                action: PkgAction::Install { aur: true, .. }
+            }
+        ));
+
+        let insp = Cli::try_parse_from(["archboat", "pkg", "aur-inspect", "yay-bin"]).unwrap();
+        assert!(matches!(
+            insp.command,
+            Commands::Pkg {
+                action: PkgAction::AurInspect { .. }
+            }
+        ));
     }
 }

@@ -45,6 +45,15 @@ pub enum ArchBoatError {
 
     #[error("Container '{0}' requires confirmation: {1}")]
     ConfirmationRequired(String, String),
+
+    #[error("Invalid package name '{name}': {reason}")]
+    InvalidPackageName { name: String, reason: String },
+
+    #[error("Package command failed ({command}): {message}")]
+    PackageCommand { command: String, message: String },
+
+    #[error("AUR build declined by user for '{pkgname}'")]
+    AurReviewDeclined { pkgname: String },
 }
 
 pub type Result<T> = std::result::Result<T, ArchBoatError>;

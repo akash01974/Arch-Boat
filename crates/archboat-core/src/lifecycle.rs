@@ -778,6 +778,22 @@ pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
     DockerCli::run_capture(&run_args)?;
 
     save_runtime_mount_state(paths, &cfg.container_name, &capture_runtime_mount_state(&session))?;
+    if !opts.minimal_test_image {
+        let manifest = crate::config::PackagesManifest::load_or_default(&paths.packages_file)?;
+        if !manifest.pacman.is_empty() {
+            let report = crate::packages::restore_pacman(paths, cfg)?;
+            if !report.pending_aur.is_empty() {
+                let _ = append_log(
+                    &paths.logs_dir,
+                    "INFO",
+                    &format!(
+                        "Pending AUR packages awaiting PKGBUILD review via 'archboat pkg restore': {}",
+                        report.pending_aur.join(", ")
+                    ),
+                );
+            }
+        }
+    }
     let _ = append_log(
         &paths.logs_dir,
         "INFO",
@@ -1138,6 +1154,9 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
                 .unwrap_or(0);
             let prev_name = format!("{}-prev-{}", cfg.container_name, ts);
             if info.running {
+                if !(opts.is_test && opts.minimal_test_image) {
+                    let _ = crate::packages::sync_manifest_from_container(paths, cfg);
+                }
                 DockerCli::run_capture(&["stop".to_string(), cfg.container_name.clone()])?;
             }
             DockerCli::run_capture(&[
@@ -1200,6 +1219,7 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
         "-Syu".to_string(),
         "--noconfirm".to_string(),
     ])?;
+    let _ = crate::packages::sync_manifest_from_container(paths, cfg);
     Ok(())
 }
 
