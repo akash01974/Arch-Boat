@@ -1,0 +1,29 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ArchBoat",
+  "version": "0.1.0",
+  "identifier": "dev.archboat.app",
+  "build": {
+    "beforeBuildCommand": "npm --prefix ../gui run build",
+    "frontendDist": "../gui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "ArchBoat",
+        "width": 1060,
+        "height": 720,
+        "minWidth": 820,
+        "minHeight": 560,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.png"]
+  }
+}

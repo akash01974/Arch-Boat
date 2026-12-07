@@ -1,0 +1,18 @@
+[package]
+name = "archboat-gui"
+version = "0.1.0"
+edition = "2021"
+description = "ArchBoat desktop GUI (Tauri 2)"
+
+[lib]
+name = "archboat_gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+archboat-core = { path = "../crates/archboat-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }

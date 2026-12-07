@@ -6,6 +6,7 @@ pub mod doctor;
 pub mod error;
 pub mod lifecycle;
 pub mod logs;
+pub mod metrics;
 pub mod notify;
 pub mod packages;
 pub mod session;

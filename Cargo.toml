@@ -3,4 +3,5 @@ resolver = "2"
 members = [
     "crates/archboat-core",
     "crates/archboat-cli",
+    "src-tauri",
 ]
