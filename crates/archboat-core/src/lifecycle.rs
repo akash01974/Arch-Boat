@@ -312,6 +312,72 @@ pub fn needs_reconciliation(info: &ContainerInspectInfo, desired_hash: &str) -> 
         != Some(desired_hash)
 }
 
+/// Describe which creation-level properties changed so confirmation prompts explain why recreation is needed.
+pub fn describe_reconciliation_diff(
+    info: &ContainerInspectInfo,
+    desired_gpu_mode: GpuMode,
+    desired_dri_gids: &[u32],
+) -> String {
+    let mut diffs = Vec::new();
+    let cur_gpu = info
+        .labels
+        .get(LABEL_GPU_MODE)
+        .map(String::as_str)
+        .unwrap_or("unknown");
+    if cur_gpu != desired_gpu_mode.as_str() {
+        diffs.push(format!("gpu_mode ({cur_gpu} -> {})", desired_gpu_mode.as_str()));
+    }
+    let desired_gids_csv: Vec<String> = desired_dri_gids.iter().map(u32::to_string).collect();
+    let desired_gids = desired_gids_csv.join(",");
+    let cur_gids = info
+        .labels
+        .get(crate::docker::LABEL_DRI_GIDS)
+        .map(String::as_str)
+        .unwrap_or("");
+    if cur_gids != desired_gids {
+        diffs.push(format!("/dev/dri gids ({cur_gids} -> {desired_gids})"));
+    }
+    if diffs.is_empty() {
+        "configuration/mounts changed".to_string()
+    } else {
+        diffs.join(", ")
+    }
+}
+
+/// Gate result before performing container recreation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileGate {
+    Proceed,
+    AskConfirmation(String),
+    NotifyHeadlessOnly(String),
+}
+
+pub fn evaluate_reconcile_gate(
+    container_name: &str,
+    info: &ContainerInspectInfo,
+    desired_gpu_mode: GpuMode,
+    desired_dri_gids: &[u32],
+    opts: &StartOptions,
+) -> ReconcileGate {
+    if opts.restart_if_stale {
+        return ReconcileGate::Proceed;
+    }
+    let diff = describe_reconciliation_diff(info, desired_gpu_mode, desired_dri_gids);
+    if opts.headless_menu {
+        return ReconcileGate::NotifyHeadlessOnly(format!(
+            "ArchBoat container '{container_name}' needs recreation ({diff}). Open ArchBoat to confirm."
+        ));
+    }
+    let running_note = if info.running {
+        " Running apps inside it will close."
+    } else {
+        ""
+    };
+    ReconcileGate::AskConfirmation(format!(
+        "Container '{container_name}' needs recreation because {diff} (keeps archboat-home; creates a rollback snapshot).{running_note}"
+    ))
+}
+
 /// Enforce commit count cap (`max_commit_layers`, default 8) without auto-flattening.
 pub fn check_commit_cap(current_commits: usize, max_commit_layers: usize) -> Result<()> {
     if current_commits >= max_commit_layers {
@@ -807,14 +873,22 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
         if !drift && !opts.force_fail_recreate_for_test {
             return Ok(session);
         }
-        if !opts.restart_if_stale {
-            return Err(ArchBoatError::ConfirmationRequired(
-                cfg.container_name.clone(),
-                format!(
-                    "Container '{}' configuration/GPU mode changed and requires recreation (which will close running apps).",
-                    cfg.container_name
-                ),
-            ));
+    }
+
+    if drift {
+        match evaluate_reconcile_gate(&cfg.container_name, &info, gpu_mode, &dri_gids, opts) {
+            ReconcileGate::Proceed => {}
+            ReconcileGate::NotifyHeadlessOnly(msg) => {
+                let _ = append_log(&paths.logs_dir, "WARN", &msg);
+                send_desktop_notification("ArchBoat recreation required", &msg, false);
+                return Err(ArchBoatError::Environment(msg));
+            }
+            ReconcileGate::AskConfirmation(msg) => {
+                return Err(ArchBoatError::ConfirmationRequired(
+                    cfg.container_name.clone(),
+                    msg,
+                ));
+            }
         }
     }
 
@@ -1326,6 +1400,7 @@ mod tests {
     fn test_needs_reconciliation_only_on_config_hash_change() {
         let mut labels = BTreeMap::new();
         labels.insert(LABEL_CONFIG_HASH.to_string(), "hash_a".to_string());
+        labels.insert(LABEL_GPU_MODE.to_string(), "intel-only".to_string());
         let info = ContainerInspectInfo {
             id: "123".to_string(),
             name: "archboat".to_string(),
@@ -1337,6 +1412,35 @@ mod tests {
         };
         assert!(!needs_reconciliation(&info, "hash_a"));
         assert!(needs_reconciliation(&info, "hash_b"));
+
+        // Stopped container with drift MUST ask confirmation and explain what changed (never reconcile silently).
+        let gate_interactive = evaluate_reconcile_gate(
+            "archboat",
+            &info,
+            GpuMode::Nvidia,
+            &[983, 987],
+            &StartOptions::default(),
+        );
+        match gate_interactive {
+            ReconcileGate::AskConfirmation(msg) => {
+                assert!(msg.contains("gpu_mode (intel-only -> nvidia)"));
+                assert!(msg.contains("archboat-home"));
+            }
+            other => panic!("expected AskConfirmation, got {other:?}"),
+        }
+
+        // Menu launch MUST notify and never recreate automatically.
+        let gate_menu = evaluate_reconcile_gate(
+            "archboat",
+            &info,
+            GpuMode::Nvidia,
+            &[983, 987],
+            &StartOptions {
+                headless_menu: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(gate_menu, ReconcileGate::NotifyHeadlessOnly(_)));
     }
 
     struct MockBackend {

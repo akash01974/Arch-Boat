@@ -159,6 +159,7 @@ RUN (getent group $GID >/dev/null || groupadd -g $GID dev) \
 RUN printf '%s\n' '#!/bin/sh' \
     'exec env __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only "$@"' \
     > /usr/local/bin/prime && chmod +x /usr/local/bin/prime
+RUN ln -sf /usr/share/alsa/alsa.conf.d/99-pulseaudio-default.conf /etc/alsa/conf.d/99-pulseaudio-default.conf
 RUN printf '%s\n' \
     'case "$PS1" in' \
     '  *"[archboat]"*) ;;' \
