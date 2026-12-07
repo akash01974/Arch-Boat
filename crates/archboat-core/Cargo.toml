@@ -1,0 +1,15 @@
+[package]
+name = "archboat-core"
+version = "0.1.0"
+edition = "2021"
+description = "Core library for managing a persistent Arch Linux Docker environment"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

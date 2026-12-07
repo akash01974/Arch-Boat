@@ -1,0 +1,7 @@
+/target/
+/gui/node_modules/
+/gui/dist/
+/.superpowers/
+/packaging/*.pkg.tar.zst
+/packaging/pkg/
+/packaging/src/
