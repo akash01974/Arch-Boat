@@ -139,8 +139,14 @@ pub fn render_dockerfile(
 ARG UID={uid}
 ARG GID={gid}
 LABEL {LABEL_MANAGED}="true" {LABEL_ROLE}="{role}" {LABEL_INSTANCE}="{instance}" {LABEL_COMMIT_COUNT}="0"
-RUN sed -i 's/^ParallelDownloads.*/ParallelDownloads = 2/' /etc/pacman.conf \
- && pacman -Syu --noconfirm --needed --disable-download-timeout base-devel git sudo mesa vulkan-intel \
+RUN printf '%s\n' \
+    'Server = https://mirrors.logal.dev/archlinux/$repo/os/$arch' \
+    'Server = https://sg.arch.niranjan.co/$repo/os/$arch' \
+    'Server = https://mirror.sahil.world/archlinux/$repo/os/$arch' \
+    'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch' \
+    > /etc/pacman.d/mirrorlist \
+ && sed -i 's/^ParallelDownloads.*/ParallelDownloads = 3/' /etc/pacman.conf \
+ && pacman -Syu --noconfirm --needed base-devel git sudo mesa vulkan-intel \
     intel-media-driver vulkan-icd-loader libpulse alsa-plugins alsa-utils \
     mesa-utils vulkan-tools noto-fonts xdg-utils \
  && pacman -Qq | sort > /etc/archboat-base-pkgs \
@@ -153,6 +159,12 @@ RUN (getent group $GID >/dev/null || groupadd -g $GID dev) \
 RUN printf '%s\n' '#!/bin/sh' \
     'exec env __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only "$@"' \
     > /usr/local/bin/prime && chmod +x /usr/local/bin/prime
+RUN printf '%s\n' \
+    'case "$PS1" in' \
+    '  *"[archboat]"*) ;;' \
+    '  *) PS1="[archboat] ${{PS1:-\\u@\\h:\\w\\$ }}" ;;' \
+    'esac' \
+    | tee -a /etc/bash.bashrc /etc/skel/.bashrc >/dev/null
 ENV XDG_RUNTIME_DIR=/tmp/runtime
 USER dev
 WORKDIR /home/dev
@@ -362,6 +374,11 @@ pub fn build_exec_args(spec: &ExecSpec<'_>) -> Result<Vec<String>> {
     }
     if spec.interactive_tty {
         args.push("-it".to_string());
+        args.push("-e".to_string());
+        args.push(
+            "PROMPT_COMMAND=case \"$PS1\" in *\"[archboat]\"*) ;; *) PS1=\"[archboat] ${PS1:-\\\\u@\\\\h:\\\\w\\\\$ }\" ;; esac"
+                .to_string(),
+        );
     }
 
     args.push("-e".to_string());
@@ -1114,6 +1131,28 @@ mod tests {
         assert!(df.contains("/usr/local/bin/prime"));
         assert!(df.contains("archboat.managed=\"true\""));
         assert!(df.contains("archboat-base-pkgs"));
+        assert!(df.contains("https://mirrors.logal.dev/archlinux/"));
+        assert!(!df.contains("--disable-download-timeout"));
+        assert!(df.contains("[archboat]"));
+    }
+
+    #[test]
+    fn test_exec_args_interactive_tty_sets_archboat_prompt_prefix() {
+        let sess = sample_session();
+        let cmd = vec!["bash".to_string(), "-l".to_string()];
+        let args = build_exec_args(&ExecSpec {
+            container_name: "archboat",
+            interactive_tty: true,
+            detached: false,
+            prime: false,
+            session: &sess,
+            has_xauth_file: false,
+            command: &cmd,
+        })
+        .unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("PROMPT_COMMAND="));
+        assert!(joined.contains("[archboat]"));
     }
 
     #[test]

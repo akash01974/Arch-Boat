@@ -96,6 +96,7 @@ pub struct UpdateOptions {
     pub confirm_rebuild: bool,
     pub aur: bool,
     pub is_test: bool,
+    pub minimal_test_image: bool,
     pub session_override: Option<HostSession>,
 }
 
@@ -1047,7 +1048,7 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
         check_free_disk_gate(&docker_root_dir(), EST_IMAGE_BUILD_BYTES)?;
         let base_role = if opts.is_test { "test-base" } else { "base" };
         let snap_role = if opts.is_test { "test-snapshot" } else { "snapshot" };
-        build_base_image(cfg, base_role, false)?;
+        build_base_image(cfg, base_role, opts.is_test && opts.minimal_test_image)?;
 
         if let Some(info) = inspect_container(&cfg.container_name)? {
             assert_managed_labels(
@@ -1076,6 +1077,7 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
                 &CreateOptions {
                     rebuild_image: false,
                     is_test: opts.is_test,
+                    minimal_test_image: opts.minimal_test_image,
                     session_override: opts.session_override.clone(),
                     ..Default::default()
                 },
@@ -1101,6 +1103,7 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
                 &CreateOptions {
                     rebuild_image: false,
                     is_test: opts.is_test,
+                    minimal_test_image: opts.minimal_test_image,
                     session_override: opts.session_override.clone(),
                     ..Default::default()
                 },

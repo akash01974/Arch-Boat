@@ -269,3 +269,133 @@ fn test_lifecycle_persistence_reconcile_and_rollback() {
             .is_empty()
     );
 }
+
+#[test]
+#[ignore = "requires Docker daemon and tests --rebuild-image on isolated test-labeled resources"]
+fn test_rebuild_image_flattens_snapshots_on_test_resources() {
+    use archboat_core::lifecycle::{update, UpdateOptions};
+    use archboat_core::ArchBoatError;
+
+    let tmp = tempdir().unwrap();
+    let cfg_root = tmp.path().join("cfg");
+    let data_root = tmp.path().join("data");
+    let paths = Paths::from_roots(&cfg_root, &data_root);
+
+    let rt = tmp.path().join("rt");
+    let pulse_dir = rt.join("pulse");
+    std::fs::create_dir_all(&pulse_dir).unwrap();
+    let wl_sock = rt.join("wayland-it-reb");
+    let ps_sock = pulse_dir.join("native");
+    let _wl_listener = UnixListener::bind(&wl_sock).unwrap();
+    let _ps_listener = UnixListener::bind(&ps_sock).unwrap();
+
+    let session = HostSession {
+        session_type: SessionType::Wayland,
+        desktop: Some("Hyprland".to_string()),
+        runtime_dir: Some(rt),
+        wayland_display: Some("wayland-it-reb".to_string()),
+        wayland_socket: Some(wl_sock),
+        wayland_socket_exists: true,
+        display: None,
+        x11_socket: None,
+        x11_socket_exists: false,
+        xauthority: None,
+        pulse_socket: Some(ps_sock),
+        pulse_socket_exists: true,
+        graphical_session_active: Some(true),
+        dri_devices: vec![],
+    };
+
+    let pid = std::process::id();
+    let mut cfg = Config::default();
+    cfg.container_name = format!("archboat-it-reb-{pid}");
+    cfg.image_name = format!("archboat-it-reb-img:{pid}");
+    cfg.home_volume = format!("archboat-it-reb-home-{pid}");
+    cfg.memory_limit = "2g".to_string();
+    cfg.shm_size = "512m".to_string();
+
+    let guard = TestCleanupGuard {
+        paths: paths.clone(),
+        cfg: cfg.clone(),
+    };
+
+    create(
+        &guard.paths,
+        &guard.cfg,
+        &CreateOptions {
+            rebuild_image: false,
+            is_test: true,
+            minimal_test_image: true,
+            session_override: Some(session.clone()),
+            gpu_mode_override: Some(GpuMode::IntelOnly),
+            extra_env: vec![],
+        },
+    )
+    .unwrap();
+
+    // Trigger 1 reconciliation so a test-snapshot exists and commit_count = 1
+    let mut cfg_rec = guard.cfg.clone();
+    cfg_rec.memory_limit = "3g".to_string();
+    start(
+        &guard.paths,
+        &cfg_rec,
+        &StartOptions {
+            is_test: true,
+            restart_if_stale: true,
+            session_override: Some(session.clone()),
+            gpu_mode_override: Some(GpuMode::IntelOnly),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        list_managed_snapshots(&cfg_rec.container_name, "test-snapshot")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 1. --rebuild-image without confirm_rebuild MUST refuse
+    let denied = update(
+        &guard.paths,
+        &cfg_rec,
+        &UpdateOptions {
+            rebuild_image: true,
+            confirm_rebuild: false,
+            is_test: true,
+            session_override: Some(session.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(denied, ArchBoatError::ConfirmationRequired(_, _)));
+
+    // 2. --rebuild-image WITH confirm_rebuild rebuilds base image, resets commit_count to 0, prunes test snapshots
+    update(
+        &guard.paths,
+        &cfg_rec,
+        &UpdateOptions {
+            rebuild_image: true,
+            confirm_rebuild: true,
+            is_test: true,
+            minimal_test_image: true,
+            session_override: Some(session),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let after = inspect_container(&cfg_rec.container_name).unwrap().unwrap();
+    assert!(after.running);
+    assert_eq!(
+        after.labels.get(LABEL_COMMIT_COUNT).map(String::as_str),
+        Some("0")
+    );
+    assert!(
+        list_managed_snapshots(&cfg_rec.container_name, "test-snapshot")
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(guard);
+}
