@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ArchBoat
+GenericName=Arch Linux Container Manager
+Comment=Run persistent Arch Linux GUI apps natively on your desktop
+Exec=/usr/bin/archboat-gui
+Icon=archboat
+Terminal=false
+Categories=System;Utility;
+StartupWMClass=archboat-gui

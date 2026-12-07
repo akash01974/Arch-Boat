@@ -1,0 +1,30 @@
+# Maintainer: ArchBoat Contributors
+pkgname=archboat
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Persistent Arch Linux Docker container manager with native Wayland/X11/PipeWire GUI app export"
+arch=('x86_64')
+url="https://github.com/archboat/archboat"
+license=('MIT')
+depends=('docker' 'webkit2gtk-4.1' 'gtk3' 'xdg-utils' 'libnotify')
+optdepends=('nvidia-container-toolkit: NVIDIA PRIME GPU offload support inside the container')
+makedepends=('cargo' 'rust' 'nodejs' 'npm')
+options=('!lto')
+
+build() {
+    cd "$startdir/.."
+    if [ ! -d gui/node_modules ]; then
+        npm --prefix gui ci
+    fi
+    npm --prefix gui run build
+    cargo build --release --locked -p archboat-cli -p archboat-gui
+}
+
+package() {
+    cd "$startdir/.."
+    install -Dm755 target/release/archboat "$pkgdir/usr/bin/archboat"
+    install -Dm755 target/release/archboat-gui "$pkgdir/usr/bin/archboat-gui"
+    install -Dm644 packaging/archboat.desktop "$pkgdir/usr/share/applications/archboat.desktop"
+    install -Dm644 packaging/archboat.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/archboat.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

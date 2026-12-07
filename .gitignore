@@ -5,3 +5,4 @@
 /packaging/*.pkg.tar.zst
 /packaging/pkg/
 /packaging/src/
+/src-tauri/gen/
