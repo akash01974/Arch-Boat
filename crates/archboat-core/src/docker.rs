@@ -1,0 +1,1126 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::config::{Config, ValidatedFolder};
+use crate::session::HostSession;
+use crate::{ArchBoatError, Result};
+
+pub const LABEL_MANAGED: &str = "archboat.managed";
+pub const LABEL_ROLE: &str = "archboat.role";
+pub const LABEL_INSTANCE: &str = "archboat.instance";
+pub const LABEL_WAYLAND_SRC: &str = "archboat.wayland_src";
+pub const LABEL_DRI_GIDS: &str = "archboat.dri_gids";
+pub const LABEL_GPU_MODE: &str = "archboat.gpu_mode";
+pub const LABEL_CONFIG_HASH: &str = "archboat.config_hash";
+pub const LABEL_COMMIT_COUNT: &str = "archboat.commit_count";
+pub const LABEL_CREATED_AT: &str = "archboat.created_at";
+
+pub const MIN_FREE_AFTER_OP_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub const EST_IMAGE_BUILD_BYTES: u64 = 1_600 * 1024 * 1024;
+pub const EST_COMMIT_BYTES: u64 = 128 * 1024 * 1024;
+
+/// GPU runtime capability selected for container creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuMode {
+    Nvidia,
+    IntelOnly,
+}
+
+impl GpuMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GpuMode::Nvidia => "nvidia",
+            GpuMode::IntelOnly => "intel-only",
+        }
+    }
+}
+
+/// Resource kind for label inspection and safe removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceKind {
+    Container,
+    Image,
+    Volume,
+}
+
+impl ResourceKind {
+    pub fn as_docker_subcmd(self) -> &'static str {
+        match self {
+            ResourceKind::Container => "container",
+            ResourceKind::Image => "image",
+            ResourceKind::Volume => "volume",
+        }
+    }
+}
+
+/// Options for building `docker run` arguments.
+#[derive(Debug, Clone)]
+pub struct RunSpec<'a> {
+    pub config: &'a Config,
+    pub image_ref: &'a str,
+    pub role: &'a str,
+    pub instance: &'a str,
+    pub gpu_mode: GpuMode,
+    pub commit_count: usize,
+    pub config_hash: &'a str,
+    pub wayland_symlink: Option<&'a Path>,
+    pub xauth_dir: &'a Path,
+    pub session: &'a HostSession,
+    pub validated_folders: &'a [ValidatedFolder],
+    pub extra_env: &'a [(&'a str, &'a str)],
+}
+
+/// Options for building `docker exec` arguments.
+#[derive(Debug, Clone)]
+pub struct ExecSpec<'a> {
+    pub container_name: &'a str,
+    pub interactive_tty: bool,
+    pub detached: bool,
+    pub prime: bool,
+    pub session: &'a HostSession,
+    pub has_xauth_file: bool,
+    pub command: &'a [String],
+}
+
+/// Parsed snapshot metadata from `docker images -a`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotImage {
+    pub id: String,
+    pub repo_tags: Vec<String>,
+    pub parent_id: String,
+    pub created_at_epoch: i64,
+    pub commit_count: usize,
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Parsed container inspect details needed by `status` and reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ContainerInspectInfo {
+    pub id: String,
+    pub name: String,
+    pub running: bool,
+    pub status: String,
+    pub image_id: String,
+    pub restart_policy: String,
+    pub labels: BTreeMap<String, String>,
+}
+
+fn validate_identifier(kind: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/')))
+    {
+        return Err(ArchBoatError::Environment(format!(
+            "Invalid {kind} '{value}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Render the `Dockerfile` adapted from `archboat.sh` with ArchBoat management labels.
+pub fn render_dockerfile(
+    uid: u32,
+    gid: u32,
+    role: &str,
+    instance: &str,
+    _hostname_safe: Option<&str>,
+) -> String {
+    format!(
+        r#"FROM archlinux:latest
+ARG UID={uid}
+ARG GID={gid}
+LABEL {LABEL_MANAGED}="true" {LABEL_ROLE}="{role}" {LABEL_INSTANCE}="{instance}" {LABEL_COMMIT_COUNT}="0"
+RUN sed -i 's/^ParallelDownloads.*/ParallelDownloads = 2/' /etc/pacman.conf \
+ && pacman -Syu --noconfirm --needed --disable-download-timeout base-devel git sudo mesa vulkan-intel \
+    intel-media-driver vulkan-icd-loader libpulse alsa-plugins alsa-utils \
+    mesa-utils vulkan-tools noto-fonts xdg-utils \
+ && pacman -Qq | sort > /etc/archboat-base-pkgs \
+ && rm -rf /var/cache/pacman/pkg/*
+RUN (getent group $GID >/dev/null || groupadd -g $GID dev) \
+ && (id -u $UID >/dev/null 2>&1 || useradd -m -u $UID -g $GID -s /bin/bash dev) \
+ && echo 'dev ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/dev \
+ && chmod 0440 /etc/sudoers.d/dev \
+ && install -d -m 700 -o $UID -g $GID /tmp/runtime
+RUN printf '%s\n' '#!/bin/sh' \
+    'exec env __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only "$@"' \
+    > /usr/local/bin/prime && chmod +x /usr/local/bin/prime
+ENV XDG_RUNTIME_DIR=/tmp/runtime
+USER dev
+WORKDIR /home/dev
+CMD ["sleep", "infinity"]
+"#
+    )
+}
+
+/// Render a fast offline-capable Dockerfile for isolated lifecycle integration tests.
+pub fn render_minimal_test_dockerfile(uid: u32, gid: u32, role: &str, instance: &str) -> String {
+    format!(
+        r#"FROM archlinux:latest
+ARG UID={uid}
+ARG GID={gid}
+LABEL {LABEL_MANAGED}="true" {LABEL_ROLE}="{role}" {LABEL_INSTANCE}="{instance}" {LABEL_COMMIT_COUNT}="0"
+RUN (getent group $GID >/dev/null || groupadd -g $GID dev) \
+ && (id -u $UID >/dev/null 2>&1 || useradd -m -u $UID -g $GID -s /bin/bash dev) \
+ && install -d -m 700 -o $UID -g $GID /tmp/runtime
+ENV XDG_RUNTIME_DIR=/tmp/runtime
+USER dev
+WORKDIR /home/dev
+CMD ["sleep", "infinity"]
+"#
+    )
+}
+
+/// Collect sorted unique GIDs for `/dev/dri/*` nodes.
+pub fn sorted_dri_gids(session: &HostSession) -> Vec<u32> {
+    let set: BTreeSet<u32> = session.dri_devices.iter().map(|d| d.gid).collect();
+    set.into_iter().collect()
+}
+
+/// Compute a stable config/mount/DRI fingerprint to detect when container recreation is required.
+pub fn compute_config_hash(
+    cfg: &Config,
+    gpu_mode: GpuMode,
+    dri_gids: &[u32],
+    has_wayland: bool,
+    has_x11: bool,
+    has_pulse: bool,
+    validated_folders: &[ValidatedFolder],
+) -> String {
+    let mut hasher = Sha256::new();
+    let cpus_str = cfg
+        .cpus
+        .map(|c| format!("{c:.3}"))
+        .unwrap_or_else(|| "all".to_string());
+    let gids_str: Vec<String> = dri_gids.iter().map(u32::to_string).collect();
+    hasher.update(
+        format!(
+            "vol={};mem={};shm={};cpus={};gpu={};gids={};wl={};x11={};pulse={};",
+            cfg.home_volume,
+            cfg.memory_limit,
+            cfg.shm_size,
+            cpus_str,
+            gpu_mode.as_str(),
+            gids_str.join(","),
+            has_wayland,
+            has_x11,
+            has_pulse
+        )
+        .as_bytes(),
+    );
+    for folder in validated_folders {
+        hasher.update(
+            format!(
+                "mount={}:{}:{};",
+                folder.host_path.display(),
+                folder.container_path.display(),
+                folder.read_only
+            )
+            .as_bytes(),
+        );
+    }
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Build safe argument list for `docker run -d ...` (zero shell concatenation, no prune/privileged).
+pub fn build_run_args(spec: &RunSpec<'_>, hostname: &str) -> Result<Vec<String>> {
+    validate_identifier("container_name", &spec.config.container_name)?;
+    validate_identifier("home_volume", &spec.config.home_volume)?;
+    validate_identifier("image_ref", spec.image_ref)?;
+    validate_identifier("memory_limit", &spec.config.memory_limit)?;
+    validate_identifier("shm_size", &spec.config.shm_size)?;
+
+    let dri_gids = sorted_dri_gids(spec.session);
+    let dri_gids_csv: Vec<String> = dri_gids.iter().map(u32::to_string).collect();
+    let wayland_src = spec
+        .wayland_symlink
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "none".to_string());
+
+    let mut args = vec![
+        "run".to_string(),
+        "-d".to_string(),
+        "--name".to_string(),
+        spec.config.container_name.clone(),
+        "--hostname".to_string(),
+        hostname.to_string(),
+        "--init".to_string(),
+        "--restart".to_string(),
+        "no".to_string(),
+        "--memory".to_string(),
+        spec.config.memory_limit.clone(),
+        "--shm-size".to_string(),
+        spec.config.shm_size.clone(),
+    ];
+
+    if let Some(cpus) = spec.config.cpus {
+        args.push("--cpus".to_string());
+        args.push(format!("{cpus}"));
+    }
+
+    if spec.gpu_mode == GpuMode::Nvidia {
+        args.push("--gpus".to_string());
+        args.push("all".to_string());
+        args.push("-e".to_string());
+        args.push("NVIDIA_DRIVER_CAPABILITIES=all".to_string());
+    }
+
+    if Path::new("/dev/dri").exists() || !spec.session.dri_devices.is_empty() {
+        args.push("--device".to_string());
+        args.push("/dev/dri".to_string());
+    }
+    for gid in &dri_gids {
+        args.push("--group-add".to_string());
+        args.push(gid.to_string());
+    }
+
+    args.push("-v".to_string());
+    args.push(format!("{}:/home/dev", spec.config.home_volume));
+    args.push("-e".to_string());
+    args.push("XDG_RUNTIME_DIR=/tmp/runtime".to_string());
+
+    if let (Some(wl_link), true) = (spec.wayland_symlink, spec.session.wayland_socket_exists) {
+        args.push("-v".to_string());
+        args.push(format!("{}:/tmp/runtime/wayland-0", wl_link.display()));
+        args.push("-e".to_string());
+        args.push("WAYLAND_DISPLAY=wayland-0".to_string());
+    }
+
+    if spec.session.display.is_some() {
+        args.push("-v".to_string());
+        args.push("/tmp/.X11-unix:/tmp/.X11-unix".to_string());
+        args.push("-v".to_string());
+        args.push(format!("{}:/tmp/xauth:ro", spec.xauth_dir.display()));
+    }
+
+    if spec.session.pulse_socket_exists {
+        if let Some(pulse_dir) = spec.session.pulse_socket.as_ref().and_then(|p| p.parent()) {
+            args.push("-v".to_string());
+            args.push(format!("{}:/tmp/runtime/pulse-dir", pulse_dir.display()));
+            args.push("-e".to_string());
+            args.push("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native".to_string());
+        }
+    }
+
+    for folder in spec.validated_folders {
+        let mut mount = format!(
+            "{}:{}",
+            folder.host_path.display(),
+            folder.container_path.display()
+        );
+        if folder.read_only {
+            mount.push_str(":ro");
+        }
+        args.push("-v".to_string());
+        args.push(mount);
+    }
+
+    for (k, v) in spec.extra_env {
+        args.push("-e".to_string());
+        args.push(format!("{k}={v}"));
+    }
+
+    for (k, v) in [
+        (LABEL_MANAGED, "true".to_string()),
+        (LABEL_ROLE, spec.role.to_string()),
+        (LABEL_INSTANCE, spec.instance.to_string()),
+        (LABEL_WAYLAND_SRC, wayland_src),
+        (LABEL_DRI_GIDS, dri_gids_csv.join(",")),
+        (LABEL_GPU_MODE, spec.gpu_mode.as_str().to_string()),
+        (LABEL_CONFIG_HASH, spec.config_hash.to_string()),
+        (LABEL_COMMIT_COUNT, spec.commit_count.to_string()),
+    ] {
+        args.push("--label".to_string());
+        args.push(format!("{k}={v}"));
+    }
+
+    args.push(spec.image_ref.to_string());
+    Ok(args)
+}
+
+/// Build safe argument list for `docker exec ...` shared by `enter`, `exec`, and `launch`.
+pub fn build_exec_args(spec: &ExecSpec<'_>) -> Result<Vec<String>> {
+    validate_identifier("container_name", spec.container_name)?;
+    if spec.command.is_empty() {
+        return Err(ArchBoatError::Environment(
+            "exec command must not be empty".to_string(),
+        ));
+    }
+
+    let mut args = vec!["exec".to_string()];
+    if spec.detached {
+        args.push("-d".to_string());
+    }
+    if spec.interactive_tty {
+        args.push("-it".to_string());
+    }
+
+    args.push("-e".to_string());
+    args.push("XDG_RUNTIME_DIR=/tmp/runtime".to_string());
+
+    if spec.session.wayland_socket_exists {
+        args.push("-e".to_string());
+        args.push("WAYLAND_DISPLAY=wayland-0".to_string());
+    }
+
+    if let Some(display) = &spec.session.display {
+        if !display.chars().any(char::is_control) {
+            args.push("-e".to_string());
+            args.push(format!("DISPLAY={display}"));
+        }
+    }
+
+    if spec.has_xauth_file {
+        args.push("-e".to_string());
+        args.push("XAUTHORITY=/tmp/xauth/auth".to_string());
+    }
+
+    if spec.session.pulse_socket_exists {
+        args.push("-e".to_string());
+        args.push("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native".to_string());
+    }
+
+    args.push(spec.container_name.to_string());
+
+    if spec.prime {
+        args.push("/usr/local/bin/prime".to_string());
+    }
+    args.extend(spec.command.iter().cloned());
+    Ok(args)
+}
+
+/// Verify labels parsed from `docker inspect` before modifying or deleting a resource.
+pub fn assert_managed_labels(
+    kind: ResourceKind,
+    name: &str,
+    labels: &BTreeMap<String, String>,
+    required_instance: Option<&str>,
+    require_test_role: bool,
+) -> Result<()> {
+    let managed = labels.get(LABEL_MANAGED).map(String::as_str) == Some("true");
+    if !managed {
+        return Err(ArchBoatError::UnmanagedResource {
+            kind: kind.as_docker_subcmd().to_string(),
+            name: name.to_string(),
+            reason: "missing archboat.managed=true label".to_string(),
+        });
+    }
+    if let Some(expected_inst) = required_instance {
+        if labels.get(LABEL_INSTANCE).map(String::as_str) != Some(expected_inst) {
+            return Err(ArchBoatError::UnmanagedResource {
+                kind: kind.as_docker_subcmd().to_string(),
+                name: name.to_string(),
+                reason: format!("archboat.instance does not match '{expected_inst}'"),
+            });
+        }
+    }
+    if require_test_role {
+        let role = labels.get(LABEL_ROLE).map(String::as_str).unwrap_or("");
+        if !role.starts_with("test") {
+            return Err(ArchBoatError::UnmanagedResource {
+                kind: kind.as_docker_subcmd().to_string(),
+                name: name.to_string(),
+                reason: format!("expected test role label, found '{role}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Probe host `statvfs` available bytes for `path` (walking up parents if unreadable).
+pub fn probe_avail_bytes(path: &Path) -> Option<u64> {
+    let mut candidate = path;
+    loop {
+        if let Ok(cstr) = CString::new(candidate.as_os_str().as_bytes()) {
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) };
+            if rc == 0 {
+                let block_size = if stat.f_frsize > 0 {
+                    stat.f_frsize as u64
+                } else {
+                    stat.f_bsize as u64
+                };
+                return Some((stat.f_bavail as u64).saturating_mul(block_size));
+            }
+        }
+        candidate = candidate.parent()?;
+    }
+}
+
+pub fn evaluate_disk_gate(avail_bytes: u64, estimated_delta_bytes: u64) -> Result<u64> {
+    let projected = avail_bytes.saturating_sub(estimated_delta_bytes);
+    if avail_bytes < MIN_FREE_AFTER_OP_BYTES || projected < MIN_FREE_AFTER_OP_BYTES {
+        return Err(ArchBoatError::InsufficientDiskSpace {
+            avail_gib: avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            projected_gib: projected as f64 / (1024.0 * 1024.0 * 1024.0),
+        });
+    }
+    Ok(projected)
+}
+
+/// Enforce the 10 GiB post-operation free-space gate before pulls/builds/commits.
+pub fn check_free_disk_gate(path: &Path, estimated_delta_bytes: u64) -> Result<u64> {
+    let avail = probe_avail_bytes(path).ok_or_else(|| {
+        ArchBoatError::Environment(format!(
+            "Could not check free disk space at {}",
+            path.display()
+        ))
+    })?;
+    evaluate_disk_gate(avail, estimated_delta_bytes)
+}
+
+/// Thin wrapper around `std::process::Command::new("docker")` prohibiting `prune`.
+pub struct DockerCli;
+
+impl DockerCli {
+    fn reject_prune(args: &[String]) -> Result<()> {
+        if args.iter().any(|a| a == "prune") {
+            return Err(ArchBoatError::Environment(
+                "docker prune commands are strictly forbidden by ArchBoat policy".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn run_capture(args: &[String]) -> Result<String> {
+        Self::reject_prune(args)?;
+        let out = Command::new("docker")
+            .args(args)
+            .output()
+            .map_err(|source| ArchBoatError::Io {
+                path: PathBuf::from("docker"),
+                source,
+            })?;
+        if !out.status.success() {
+            return Err(ArchBoatError::DockerCommand {
+                command: format!("docker {}", args.join(" ")),
+                message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    pub fn run_streaming_build(args: &[String], dockerfile: &str) -> Result<()> {
+        Self::reject_prune(args)?;
+        let mut child = Command::new("docker")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|source| ArchBoatError::Io {
+                path: PathBuf::from("docker"),
+                source,
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(dockerfile.as_bytes())
+                .map_err(|source| ArchBoatError::Io {
+                    path: PathBuf::from("docker-build-stdin"),
+                    source,
+                })?;
+        }
+        let status = child.wait().map_err(|source| ArchBoatError::Io {
+            path: PathBuf::from("docker"),
+            source,
+        })?;
+        if !status.success() {
+            return Err(ArchBoatError::DockerCommand {
+                command: format!("docker {}", args.join(" ")),
+                message: format!("docker build exited with {status}"),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn run_inherit(args: &[String]) -> Result<i32> {
+        Self::reject_prune(args)?;
+        let status = Command::new("docker")
+            .args(args)
+            .status()
+            .map_err(|source| ArchBoatError::Io {
+                path: PathBuf::from("docker"),
+                source,
+            })?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawContainerInspect {
+    #[serde(rename = "Id")]
+    id: String,
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Image")]
+    image: String,
+    #[serde(rename = "State")]
+    state: RawContainerState,
+    #[serde(rename = "HostConfig")]
+    host_config: RawHostConfig,
+    #[serde(rename = "Config")]
+    config: RawContainerConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawContainerState {
+    #[serde(rename = "Running")]
+    running: bool,
+    #[serde(rename = "Status")]
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawHostConfig {
+    #[serde(rename = "RestartPolicy")]
+    restart_policy: RawRestartPolicy,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRestartPolicy {
+    #[serde(rename = "Name")]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawContainerConfig {
+    #[serde(rename = "Labels")]
+    labels: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawImageInspect {
+    #[serde(rename = "Id")]
+    id: String,
+    #[serde(rename = "RepoTags")]
+    repo_tags: Option<Vec<String>>,
+    #[serde(rename = "Parent")]
+    parent: Option<String>,
+    #[serde(rename = "Config")]
+    config: Option<RawContainerConfig>,
+    #[serde(rename = "RootFS")]
+    root_fs: Option<RawRootFs>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRootFs {
+    #[serde(rename = "Layers")]
+    layers: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVolumeInspect {
+    #[serde(rename = "Labels")]
+    labels: Option<BTreeMap<String, String>>,
+}
+
+fn docker_inspect_json(kind: ResourceKind, name: &str) -> Result<Option<String>> {
+    let args = vec![
+        kind.as_docker_subcmd().to_string(),
+        "inspect".to_string(),
+        name.to_string(),
+    ];
+    let out = Command::new("docker")
+        .args(&args)
+        .output()
+        .map_err(|source| ArchBoatError::Io {
+            path: PathBuf::from("docker"),
+            source,
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.to_ascii_lowercase().contains("no such") {
+            return Ok(None);
+        }
+        return Err(ArchBoatError::DockerCommand {
+            command: format!("docker {} inspect {name}", kind.as_docker_subcmd()),
+            message: stderr.trim().to_string(),
+        });
+    }
+    Ok(Some(String::from_utf8_lossy(&out.stdout).to_string()))
+}
+
+pub fn inspect_container(name: &str) -> Result<Option<ContainerInspectInfo>> {
+    let Some(json) = docker_inspect_json(ResourceKind::Container, name)? else {
+        return Ok(None);
+    };
+    let mut arr: Vec<RawContainerInspect> =
+        serde_json::from_str(&json).map_err(|e| ArchBoatError::Environment(e.to_string()))?;
+    let Some(item) = arr.pop() else {
+        return Ok(None);
+    };
+    Ok(Some(ContainerInspectInfo {
+        id: item.id,
+        name: item.name.trim_start_matches('/').to_string(),
+        running: item.state.running,
+        status: item.state.status,
+        image_id: item.image,
+        restart_policy: item.host_config.restart_policy.name,
+        labels: item.config.labels.unwrap_or_default(),
+    }))
+}
+
+pub fn inspect_image(
+    image_ref: &str,
+) -> Result<Option<(String, BTreeMap<String, String>, usize)>> {
+    let Some(json) = docker_inspect_json(ResourceKind::Image, image_ref)? else {
+        return Ok(None);
+    };
+    let mut arr: Vec<RawImageInspect> =
+        serde_json::from_str(&json).map_err(|e| ArchBoatError::Environment(e.to_string()))?;
+    let Some(item) = arr.pop() else {
+        return Ok(None);
+    };
+    let labels = item.config.and_then(|c| c.labels).unwrap_or_default();
+    let layers = item.root_fs.and_then(|r| r.layers).map(|l| l.len()).unwrap_or(0);
+    Ok(Some((item.id, labels, layers)))
+}
+
+pub fn inspect_volume_labels(vol_name: &str) -> Result<Option<BTreeMap<String, String>>> {
+    let Some(json) = docker_inspect_json(ResourceKind::Volume, vol_name)? else {
+        return Ok(None);
+    };
+    let mut arr: Vec<RawVolumeInspect> =
+        serde_json::from_str(&json).map_err(|e| ArchBoatError::Environment(e.to_string()))?;
+    let Some(item) = arr.pop() else {
+        return Ok(None);
+    };
+    Ok(Some(item.labels.unwrap_or_default()))
+}
+
+pub fn is_nvidia_runtime_registered() -> bool {
+    let args = vec![
+        "info".to_string(),
+        "--format".to_string(),
+        "{{range $k, $v := .Runtimes}}{{$k}},{{end}}".to_string(),
+    ];
+    DockerCli::run_capture(&args)
+        .map(|s| s.split(',').any(|r| r.trim() == "nvidia"))
+        .unwrap_or(false)
+}
+
+pub fn detect_gpu_mode() -> GpuMode {
+    if is_nvidia_runtime_registered()
+        && (Path::new("/dev/nvidia0").exists() || Path::new("/dev/nvidiactl").exists())
+    {
+        GpuMode::Nvidia
+    } else {
+        GpuMode::IntelOnly
+    }
+}
+
+pub fn docker_root_dir() -> PathBuf {
+    DockerCli::run_capture(&[
+        "info".to_string(),
+        "--format".to_string(),
+        "{{.DockerRootDir}}".to_string(),
+    ])
+    .map(|s| PathBuf::from(s.trim()))
+    .ok()
+    .filter(|p| !p.as_os_str().is_empty())
+    .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Ensure no unlabeled pre-existing container, image, or volume collides with configured names.
+pub fn ensure_no_unlabeled_collisions(
+    cfg: &Config,
+    check_image: bool,
+    check_volume: bool,
+) -> Result<()> {
+    if let Some(c) = inspect_container(&cfg.container_name)? {
+        if c.labels.get(LABEL_MANAGED).map(String::as_str) != Some("true") {
+            return Err(ArchBoatError::UnmanagedResource {
+                kind: "container".to_string(),
+                name: cfg.container_name.clone(),
+                reason: "already exists without archboat.managed=true; inspect/remove manually or pick another container_name".to_string(),
+            });
+        }
+    }
+    if check_image {
+        if let Some((_, labels, _)) = inspect_image(&cfg.image_name)? {
+            if labels.get(LABEL_MANAGED).map(String::as_str) != Some("true") {
+                return Err(ArchBoatError::UnmanagedResource {
+                    kind: "image".to_string(),
+                    name: cfg.image_name.clone(),
+                    reason: "already exists without archboat.managed=true; inspect/remove manually or pick another image_name".to_string(),
+                });
+            }
+        }
+    }
+    if check_volume {
+        if let Some(labels) = inspect_volume_labels(&cfg.home_volume)? {
+            if labels.get(LABEL_MANAGED).map(String::as_str) != Some("true") {
+                return Err(ArchBoatError::UnmanagedResource {
+                    kind: "volume".to_string(),
+                    name: cfg.home_volume.clone(),
+                    reason: "already exists without archboat.managed=true; ArchBoat refuses to overwrite or delete unlabeled volumes".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_managed_container(
+    name: &str,
+    expected_instance: Option<&str>,
+    require_test_role: bool,
+) -> Result<()> {
+    let Some(info) = inspect_container(name)? else {
+        return Ok(());
+    };
+    assert_managed_labels(
+        ResourceKind::Container,
+        name,
+        &info.labels,
+        expected_instance,
+        require_test_role,
+    )?;
+    DockerCli::run_capture(&["rm".to_string(), "-f".to_string(), name.to_string()])?;
+    Ok(())
+}
+
+pub fn remove_managed_image(
+    image_ref: &str,
+    expected_instance: Option<&str>,
+    require_test_role: bool,
+) -> Result<()> {
+    let Some((_, labels, _)) = inspect_image(image_ref)? else {
+        return Ok(());
+    };
+    assert_managed_labels(
+        ResourceKind::Image,
+        image_ref,
+        &labels,
+        expected_instance,
+        require_test_role,
+    )?;
+    DockerCli::run_capture(&["rmi".to_string(), image_ref.to_string()])?;
+    Ok(())
+}
+
+pub fn remove_managed_volume(
+    vol_name: &str,
+    expected_instance: Option<&str>,
+    require_test_role: bool,
+) -> Result<()> {
+    let Some(labels) = inspect_volume_labels(vol_name)? else {
+        return Ok(());
+    };
+    assert_managed_labels(
+        ResourceKind::Volume,
+        vol_name,
+        &labels,
+        expected_instance,
+        require_test_role,
+    )?;
+    DockerCli::run_capture(&[
+        "volume".to_string(),
+        "rm".to_string(),
+        vol_name.to_string(),
+    ])?;
+    Ok(())
+}
+
+/// List all snapshot images (including `<none>:<none>` intermediate ones) matching ALL three labels.
+pub fn list_managed_snapshots(instance: &str, role: &str) -> Result<Vec<SnapshotImage>> {
+    let raw_ids = DockerCli::run_capture(&[
+        "images".to_string(),
+        "-a".to_string(),
+        "--no-trunc".to_string(),
+        "--filter".to_string(),
+        format!("label={LABEL_MANAGED}=true"),
+        "--filter".to_string(),
+        format!("label={LABEL_ROLE}={role}"),
+        "--filter".to_string(),
+        format!("label={LABEL_INSTANCE}={instance}"),
+        "--format".to_string(),
+        "{{.ID}}".to_string(),
+    ])?;
+
+    let mut seen = BTreeSet::new();
+    let mut snapshots = Vec::new();
+    for line in raw_ids.lines() {
+        let id = line.trim();
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        if let Some(json) = docker_inspect_json(ResourceKind::Image, id)? {
+            let mut arr: Vec<RawImageInspect> = serde_json::from_str(&json)
+                .map_err(|e| ArchBoatError::Environment(e.to_string()))?;
+            if let Some(item) = arr.pop() {
+                let labels = item.config.and_then(|c| c.labels).unwrap_or_default();
+                let created_at_epoch = labels
+                    .get(LABEL_CREATED_AT)
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let commit_count = labels
+                    .get(LABEL_COMMIT_COUNT)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                snapshots.push(SnapshotImage {
+                    id: item.id,
+                    repo_tags: item.repo_tags.unwrap_or_default(),
+                    parent_id: item.parent.unwrap_or_default(),
+                    created_at_epoch,
+                    commit_count,
+                    labels,
+                });
+            }
+        }
+    }
+    Ok(snapshots)
+}
+
+pub fn host_uname_node() -> String {
+    Command::new("uname")
+        .arg("-n")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "archboat".to_string())
+}
+
+pub fn current_uid_gid() -> (u32, u32) {
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    (uid, gid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SharedFolder;
+    use crate::session::{DriDevice, GpuVendor, SessionType};
+
+    fn sample_session() -> HostSession {
+        HostSession {
+            session_type: SessionType::Wayland,
+            desktop: Some("Hyprland".to_string()),
+            runtime_dir: Some(PathBuf::from("/run/user/1000")),
+            wayland_display: Some("wayland-1".to_string()),
+            wayland_socket: Some(PathBuf::from("/run/user/1000/wayland-1")),
+            wayland_socket_exists: true,
+            display: Some(":1".to_string()),
+            x11_socket: Some(PathBuf::from("/tmp/.X11-unix/X1")),
+            x11_socket_exists: true,
+            xauthority: None,
+            pulse_socket: Some(PathBuf::from("/run/user/1000/pulse/native")),
+            pulse_socket_exists: true,
+            graphical_session_active: Some(true),
+            dri_devices: vec![
+                DriDevice {
+                    path: PathBuf::from("/dev/dri/card1"),
+                    gid: 983,
+                    pci_slot: Some("0000:00:02.0".to_string()),
+                    vendor: GpuVendor::Intel,
+                },
+                DriDevice {
+                    path: PathBuf::from("/dev/dri/renderD128"),
+                    gid: 987,
+                    pci_slot: Some("0000:00:02.0".to_string()),
+                    vendor: GpuVendor::Intel,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn test_run_args_match_security_and_performance_rules() {
+        let cfg = Config::default();
+        let sess = sample_session();
+        let wl_link = PathBuf::from("/home/akash/.local/share/archboat/wayland-sock");
+        let xauth_dir = PathBuf::from("/home/akash/.local/share/archboat/x");
+        let spec = RunSpec {
+            config: &cfg,
+            image_ref: "archboat:latest",
+            role: "runtime",
+            instance: "archboat",
+            gpu_mode: GpuMode::IntelOnly,
+            commit_count: 0,
+            config_hash: "abc123",
+            wayland_symlink: Some(&wl_link),
+            xauth_dir: &xauth_dir,
+            session: &sess,
+            validated_folders: &[],
+            extra_env: &[],
+        };
+
+        let args = build_run_args(&spec, "LEO").unwrap();
+        let joined = args.join(" ");
+
+        assert!(!args.contains(&"--privileged".to_string()));
+        assert!(!joined.contains("--pid=host"));
+        assert!(!joined.contains("docker.sock"));
+        assert!(!joined.contains("prune"));
+        assert!(!args.contains(&"--gpus".to_string()));
+        assert!(!args.contains(&"--cpus".to_string()));
+        assert!(joined.contains("--restart no"));
+        assert!(args.contains(&"--init".to_string()));
+        assert!(joined.contains("--memory 10g"));
+        assert!(joined.contains("--shm-size 2g"));
+        assert!(joined.contains("archboat-home:/home/dev"));
+        assert!(joined.contains("/tmp/.X11-unix:/tmp/.X11-unix"));
+        assert!(joined.contains("/run/user/1000/pulse:/tmp/runtime/pulse-dir"));
+        assert!(joined.contains("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native"));
+        assert!(joined.contains(&format!("{}:/tmp/runtime/wayland-0", wl_link.display())));
+        assert!(joined.contains("archboat.managed=true"));
+        assert!(joined.contains("archboat.role=runtime"));
+        assert!(joined.contains("archboat.instance=archboat"));
+        assert!(joined.contains("archboat.commit_count=0"));
+        assert!(joined.contains("--group-add 983"));
+        assert!(joined.contains("--group-add 987"));
+    }
+
+    #[test]
+    fn test_run_args_nvidia_mode_adds_gpus_all() {
+        let mut cfg = Config::default();
+        cfg.shared_folders.push(SharedFolder {
+            host_path: PathBuf::from("/tmp/share"),
+            container_path: PathBuf::from("/home/dev/share"),
+            read_only: true,
+        });
+        let sess = sample_session();
+        let xauth_dir = PathBuf::from("/home/akash/.local/share/archboat/x");
+        let folder = ValidatedFolder {
+            host_path: PathBuf::from("/tmp/share"),
+            container_path: PathBuf::from("/home/dev/share"),
+            read_only: true,
+            sensitive_warning: None,
+        };
+        let spec = RunSpec {
+            config: &cfg,
+            image_ref: "archboat:latest",
+            role: "runtime",
+            instance: "archboat",
+            gpu_mode: GpuMode::Nvidia,
+            commit_count: 2,
+            config_hash: "xyz",
+            wayland_symlink: None,
+            xauth_dir: &xauth_dir,
+            session: &sess,
+            validated_folders: &[folder],
+            extra_env: &[],
+        };
+
+        let args = build_run_args(&spec, "LEO").unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("--gpus all"));
+        assert!(joined.contains("NVIDIA_DRIVER_CAPABILITIES=all"));
+        assert!(joined.contains("archboat.gpu_mode=nvidia"));
+        assert!(joined.contains("archboat.commit_count=2"));
+        assert!(joined.contains("/tmp/share:/home/dev/share:ro"));
+    }
+
+    #[test]
+    fn test_exec_args_omit_xauthority_when_unset_and_wrap_prime() {
+        let sess = sample_session();
+        let cmd = vec!["glxinfo".to_string(), "-B".to_string()];
+
+        let no_xauth = build_exec_args(&ExecSpec {
+            container_name: "archboat",
+            interactive_tty: false,
+            detached: false,
+            prime: false,
+            session: &sess,
+            has_xauth_file: false,
+            command: &cmd,
+        })
+        .unwrap();
+        let joined_no = no_xauth.join(" ");
+        assert!(!joined_no.contains("XAUTHORITY="));
+        assert!(joined_no.contains("DISPLAY=:1"));
+        assert!(joined_no.contains("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native"));
+        assert!(!joined_no.contains("/usr/local/bin/prime"));
+        assert_eq!(&no_xauth[no_xauth.len() - 2..], ["glxinfo", "-B"]);
+
+        let with_prime = build_exec_args(&ExecSpec {
+            container_name: "archboat",
+            interactive_tty: false,
+            detached: false,
+            prime: true,
+            session: &sess,
+            has_xauth_file: true,
+            command: &cmd,
+        })
+        .unwrap();
+        let joined_prime = with_prime.join(" ");
+        assert!(joined_prime.contains("XAUTHORITY=/tmp/xauth/auth"));
+        assert_eq!(
+            &with_prime[with_prime.len() - 3..],
+            ["/usr/local/bin/prime", "glxinfo", "-B"]
+        );
+    }
+
+    #[test]
+    fn test_assert_managed_labels_blocks_unlabeled_winboat_and_unlabeled_volume() {
+        let winboat_labels = BTreeMap::new();
+        assert!(assert_managed_labels(
+            ResourceKind::Container,
+            "WinBoat",
+            &winboat_labels,
+            None,
+            false
+        )
+        .is_err());
+
+        let unlabeled_vol = BTreeMap::new();
+        assert!(assert_managed_labels(
+            ResourceKind::Volume,
+            "archboat-home",
+            &unlabeled_vol,
+            Some("archboat-home"),
+            false
+        )
+        .is_err());
+
+        let mut foreign_snap = BTreeMap::new();
+        foreign_snap.insert(LABEL_MANAGED.to_string(), "true".to_string());
+        foreign_snap.insert(LABEL_ROLE.to_string(), "snapshot".to_string());
+        foreign_snap.insert(LABEL_INSTANCE.to_string(), "archboat".to_string());
+        assert!(assert_managed_labels(
+            ResourceKind::Image,
+            "snap:1",
+            &foreign_snap,
+            Some("archboat-it-123"),
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_disk_gate_rejects_under_10_gib() {
+        let gib = 1024 * 1024 * 1024;
+        assert!(evaluate_disk_gate(11 * gib, 2 * gib).is_err());
+        assert!(evaluate_disk_gate(15 * gib, 2 * gib).is_ok());
+    }
+
+    #[test]
+    fn test_dockerfile_contains_managed_labels_and_prime_script() {
+        let df = render_dockerfile(1000, 1000, "base", "archboat", None);
+        assert!(df.contains("FROM archlinux:latest"));
+        assert!(df.contains("/usr/local/bin/prime"));
+        assert!(df.contains("archboat.managed=\"true\""));
+        assert!(df.contains("archboat-base-pkgs"));
+    }
+
+    #[test]
+    fn test_docker_cli_rejects_prune_commands() {
+        let err = DockerCli::run_capture(&["system".to_string(), "prune".to_string(), "-f".to_string()]);
+        assert!(err.is_err());
+        let err2 = DockerCli::run_capture(&["image".to_string(), "prune".to_string()]);
+        assert!(err2.is_err());
+    }
+}

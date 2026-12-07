@@ -26,6 +26,25 @@ pub enum ArchBoatError {
 
     #[error("Environment error: {0}")]
     Environment(String),
+
+    #[error("Unmanaged or unlabeled Docker resource '{name}' ({kind}): {reason}")]
+    UnmanagedResource {
+        kind: String,
+        name: String,
+        reason: String,
+    },
+
+    #[error("Insufficient disk space: {avail_gib:.2} GiB free, projected {projected_gib:.2} GiB after operation (minimum 10.00 GiB required)")]
+    InsufficientDiskSpace {
+        avail_gib: f64,
+        projected_gib: f64,
+    },
+
+    #[error("Docker command failed ({command}): {message}")]
+    DockerCommand { command: String, message: String },
+
+    #[error("Container '{0}' requires confirmation: {1}")]
+    ConfirmationRequired(String, String),
 }
 
 pub type Result<T> = std::result::Result<T, ArchBoatError>;

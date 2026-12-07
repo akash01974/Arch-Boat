@@ -1,0 +1,1431 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::autostart::{is_autostart_enabled, wait_for_session_sockets};
+use crate::config::{validate_shared_folder, Config, Paths, ValidatedFolder};
+use crate::docker::{
+    assert_managed_labels, build_exec_args, build_run_args, check_free_disk_gate,
+    compute_config_hash, current_uid_gid, detect_gpu_mode, docker_root_dir,
+    ensure_no_unlabeled_collisions, host_uname_node, inspect_container, inspect_image,
+    inspect_volume_labels, list_managed_snapshots, remove_managed_container, remove_managed_image,
+    remove_managed_volume, render_dockerfile, render_minimal_test_dockerfile, sorted_dri_gids,
+    ContainerInspectInfo, DockerCli, ExecSpec, GpuMode, ResourceKind, RunSpec, SnapshotImage,
+    EST_COMMIT_BYTES, EST_IMAGE_BUILD_BYTES, LABEL_COMMIT_COUNT, LABEL_CONFIG_HASH,
+    LABEL_CREATED_AT, LABEL_GPU_MODE, LABEL_INSTANCE, LABEL_MANAGED, LABEL_ROLE,
+};
+use crate::logs::{append_log, send_desktop_notification};
+use crate::session::{detect_host_session, is_live_unix_socket, HostSession};
+use crate::{ArchBoatError, Result};
+
+/// Recorded socket identity when a container started, used to detect stale live mounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeMountState {
+    pub wayland_target: Option<PathBuf>,
+    pub wayland_dev: Option<u64>,
+    pub wayland_ino: Option<u64>,
+    pub pulse_dir: Option<PathBuf>,
+    pub pulse_dir_dev: Option<u64>,
+    pub pulse_dir_ino: Option<u64>,
+}
+
+/// Reason a running container's mounted socket went stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleMountReason {
+    WaylandReplacedSamePath(PathBuf),
+    WaylandSwitchedNewPath { old: PathBuf, new: PathBuf },
+    WaylandSocketGone(PathBuf),
+    PulseDirRecreated(PathBuf),
+}
+
+impl std::fmt::Display for StaleMountReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StaleMountReason::WaylandReplacedSamePath(p) => {
+                write!(f, "Wayland socket '{}' was replaced while running", p.display())
+            }
+            StaleMountReason::WaylandSwitchedNewPath { old, new } => write!(
+                f,
+                "Wayland socket moved from '{}' to '{}' while running",
+                old.display(),
+                new.display()
+            ),
+            StaleMountReason::WaylandSocketGone(p) => {
+                write!(f, "Wayland socket '{}' is no longer active", p.display())
+            }
+            StaleMountReason::PulseDirRecreated(p) => write!(
+                f,
+                "PulseAudio directory '{}' was recreated while running",
+                p.display()
+            ),
+        }
+    }
+}
+
+/// Options controlling `create`.
+#[derive(Debug, Clone, Default)]
+pub struct CreateOptions {
+    pub rebuild_image: bool,
+    pub is_test: bool,
+    pub minimal_test_image: bool,
+    pub session_override: Option<HostSession>,
+    pub gpu_mode_override: Option<GpuMode>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+/// Options controlling `start` / `enter` / `exec`.
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+    pub wait_for_session: bool,
+    pub restart_if_stale: bool,
+    pub headless_menu: bool,
+    pub is_test: bool,
+    pub session_override: Option<HostSession>,
+    pub gpu_mode_override: Option<GpuMode>,
+    pub force_fail_recreate_for_test: bool,
+}
+
+/// Options controlling `update`.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateOptions {
+    pub rebuild_image: bool,
+    pub confirm_rebuild: bool,
+    pub aur: bool,
+    pub is_test: bool,
+    pub session_override: Option<HostSession>,
+}
+
+/// Lifecycle status summary returned by `status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LifecycleStatus {
+    pub container_exists: bool,
+    pub container_running: bool,
+    pub container_status: String,
+    pub restart_policy: Option<String>,
+    pub gpu_mode: Option<String>,
+    pub commit_count: usize,
+    pub snapshot_count: usize,
+    pub home_volume_exists: bool,
+    pub home_volume_managed: bool,
+    pub needs_reconciliation: bool,
+    pub stale_mount_reason: Option<String>,
+    pub autostart_enabled: bool,
+}
+
+pub fn wayland_symlink_path(paths: &Paths) -> PathBuf {
+    paths.data_dir.join("wayland-sock")
+}
+
+fn runtime_state_path(paths: &Paths, instance: &str) -> PathBuf {
+    paths.data_dir.join("state").join(format!("{instance}.json"))
+}
+
+fn save_runtime_mount_state(
+    paths: &Paths,
+    instance: &str,
+    state: &RuntimeMountState,
+) -> Result<()> {
+    let path = runtime_state_path(paths, instance);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| ArchBoatError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let body = serde_json::to_string_pretty(state)
+        .map_err(|e| ArchBoatError::Environment(e.to_string()))?;
+    fs::write(&path, body).map_err(|source| ArchBoatError::Io { path, source })
+}
+
+fn load_runtime_mount_state(paths: &Paths, instance: &str) -> Option<RuntimeMountState> {
+    let path = runtime_state_path(paths, instance);
+    let body = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+fn remove_runtime_mount_state(paths: &Paths, instance: &str) {
+    let _ = fs::remove_file(runtime_state_path(paths, instance));
+}
+
+/// Verify `socket_target` is a live Unix socket and atomically replace `link_path`.
+pub fn atomic_update_wayland_symlink(socket_target: &Path, link_path: &Path) -> Result<()> {
+    if !is_live_unix_socket(socket_target) {
+        return Err(ArchBoatError::Environment(format!(
+            "Wayland socket '{}' does not exist or is not listening; refusing to point symlink at it",
+            socket_target.display()
+        )));
+    }
+    let parent = link_path.parent().ok_or_else(|| {
+        ArchBoatError::Environment(format!("Invalid symlink path '{}'", link_path.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|source| ArchBoatError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        link_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wayland-sock"),
+        std::process::id(),
+        nonce
+    );
+    let tmp_link = parent.join(tmp_name);
+    let _ = fs::remove_file(&tmp_link);
+
+    std::os::unix::fs::symlink(socket_target, &tmp_link).map_err(|source| ArchBoatError::Io {
+        path: tmp_link.clone(),
+        source,
+    })?;
+    if let Err(source) = fs::rename(&tmp_link, link_path) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(ArchBoatError::Io {
+            path: link_path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// Copy `$XAUTHORITY` to `xauth_dir/auth` (`0600`) only when set and present.
+pub fn refresh_xauth(session: &HostSession, xauth_dir: &Path) -> Result<bool> {
+    fs::create_dir_all(xauth_dir).map_err(|source| ArchBoatError::Io {
+        path: xauth_dir.to_path_buf(),
+        source,
+    })?;
+    let dest = xauth_dir.join("auth");
+
+    if let Some(src) = &session.xauthority {
+        if src.is_file() {
+            fs::copy(src, &dest).map_err(|source| ArchBoatError::Io {
+                path: dest.clone(),
+                source,
+            })?;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).map_err(|source| {
+                ArchBoatError::Io {
+                    path: dest.clone(),
+                    source,
+                }
+            })?;
+            return Ok(true);
+        }
+    }
+
+    if dest.exists() {
+        let _ = fs::remove_file(&dest);
+    }
+    Ok(false)
+}
+
+fn stat_dev_ino(path: &Path) -> (Option<u64>, Option<u64>) {
+    match fs::metadata(path) {
+        Ok(m) => (Some(m.dev()), Some(m.ino())),
+        Err(_) => (None, None),
+    }
+}
+
+/// Capture current host socket inode metadata for stale-mount detection.
+pub fn capture_runtime_mount_state(session: &HostSession) -> RuntimeMountState {
+    let (wayland_target, wayland_dev, wayland_ino) = if session.wayland_socket_exists {
+        if let Some(wl) = &session.wayland_socket {
+            let (d, i) = stat_dev_ino(wl);
+            (Some(wl.clone()), d, i)
+        } else {
+            (None, None, None)
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let (pulse_dir, pulse_dir_dev, pulse_dir_ino) = if session.pulse_socket_exists {
+        if let Some(pdir) = session.pulse_socket.as_ref().and_then(|p| p.parent()) {
+            let (d, i) = stat_dev_ino(pdir);
+            (Some(pdir.to_path_buf()), d, i)
+        } else {
+            (None, None, None)
+        }
+    } else {
+        (None, None, None)
+    };
+
+    RuntimeMountState {
+        wayland_target,
+        wayland_dev,
+        wayland_ino,
+        pulse_dir,
+        pulse_dir_dev,
+        pulse_dir_ino,
+    }
+}
+
+/// Compare saved mount state at container start against current live host sockets.
+pub fn detect_stale_mount(
+    saved: &RuntimeMountState,
+    live: &HostSession,
+) -> Option<StaleMountReason> {
+    if let Some(old_wl) = &saved.wayland_target {
+        match &live.wayland_socket {
+            Some(new_wl) if live.wayland_socket_exists => {
+                if new_wl != old_wl {
+                    return Some(StaleMountReason::WaylandSwitchedNewPath {
+                        old: old_wl.clone(),
+                        new: new_wl.clone(),
+                    });
+                }
+                let (cur_dev, cur_ino) = stat_dev_ino(new_wl);
+                if cur_dev != saved.wayland_dev || cur_ino != saved.wayland_ino {
+                    return Some(StaleMountReason::WaylandReplacedSamePath(new_wl.clone()));
+                }
+            }
+            _ => {
+                return Some(StaleMountReason::WaylandSocketGone(old_wl.clone()));
+            }
+        }
+    }
+
+    if let Some(old_pdir) = &saved.pulse_dir {
+        let (cur_dev, cur_ino) = stat_dev_ino(old_pdir);
+        if cur_dev.is_none() || cur_dev != saved.pulse_dir_dev || cur_ino != saved.pulse_dir_ino {
+            return Some(StaleMountReason::PulseDirRecreated(old_pdir.clone()));
+        }
+    }
+
+    None
+}
+
+/// Determine whether container creation-level config/DRI/GPU labels differ from desired config.
+pub fn needs_reconciliation(info: &ContainerInspectInfo, desired_hash: &str) -> bool {
+    info.labels
+        .get(LABEL_CONFIG_HASH)
+        .map(String::as_str)
+        != Some(desired_hash)
+}
+
+/// Enforce commit count cap (`max_commit_layers`, default 8) without auto-flattening.
+pub fn check_commit_cap(current_commits: usize, max_commit_layers: usize) -> Result<()> {
+    if current_commits >= max_commit_layers {
+        return Err(ArchBoatError::ConfirmationRequired(
+            "archboat".to_string(),
+            format!(
+                "ArchBoat commit count ({current_commits}) reached cap ({max_commit_layers}). \
+                 Auto-flattening is disabled because rebuilding from base image can discard edits in /etc and elsewhere outside /home/dev. \
+                 Back up any system edits and run `archboat update --rebuild-image --yes-rebuild` after confirmation."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Select obsolete snapshot image IDs strictly filtered by managed+role+instance, ordered child-first.
+pub fn select_snapshots_to_prune(
+    snapshots: &[SnapshotImage],
+    instance: &str,
+    role: &str,
+    max_snapshots: usize,
+) -> Vec<String> {
+    let mut matching: Vec<&SnapshotImage> = snapshots
+        .iter()
+        .filter(|s| {
+            s.labels.get(LABEL_MANAGED).map(String::as_str) == Some("true")
+                && s.labels.get(LABEL_ROLE).map(String::as_str) == Some(role)
+                && s.labels.get(LABEL_INSTANCE).map(String::as_str) == Some(instance)
+        })
+        .collect();
+
+    matching.sort_by(|a, b| {
+        b.commit_count
+            .cmp(&a.commit_count)
+            .then_with(|| b.created_at_epoch.cmp(&a.created_at_epoch))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    if matching.len() <= max_snapshots {
+        return Vec::new();
+    }
+
+    let obsolete = &matching[max_snapshots..];
+    let obsolete_ids: HashSet<&str> = obsolete.iter().map(|s| s.id.as_str()).collect();
+    let mut remaining: Vec<&SnapshotImage> = obsolete.to_vec();
+    let mut ordered = Vec::with_capacity(remaining.len());
+
+    // Emit child images before their parent images so `docker rmi` deletes cleanly.
+    while !remaining.is_empty() {
+        let active_parents: HashSet<&str> =
+            remaining.iter().map(|s| s.parent_id.as_str()).collect();
+        let mut progress = false;
+        let mut next_remaining = Vec::new();
+        for item in remaining {
+            if !active_parents.contains(item.id.as_str()) || !obsolete_ids.contains(item.id.as_str()) {
+                ordered.push(item.id.clone());
+                progress = true;
+            } else {
+                next_remaining.push(item);
+            }
+        }
+        if !progress {
+            for item in next_remaining {
+                ordered.push(item.id.clone());
+            }
+            break;
+        }
+        remaining = next_remaining;
+    }
+
+    ordered
+}
+
+/// Abstract operations for testing zero-loss rename+rollback reconciliation deterministically.
+pub trait ReconcileBackend {
+    fn stop_container(&mut self, name: &str) -> Result<()>;
+    fn commit_snapshot(
+        &mut self,
+        container: &str,
+        snap_tag: &str,
+        instance: &str,
+        role: &str,
+        commit_count: usize,
+    ) -> Result<()>;
+    fn rename_container(&mut self, old_name: &str, new_name: &str) -> Result<()>;
+    fn create_and_start_from_snapshot(&mut self, snap_tag: &str, name: &str) -> Result<()>;
+    fn remove_partial_container(&mut self, name: &str) -> Result<()>;
+    fn remove_old_container(&mut self, prev_name: &str) -> Result<()>;
+}
+
+/// Execute zero-loss reconciliation, restoring old container name & keeping snapshot if new start fails.
+pub fn reconcile_with_rollback<B: ReconcileBackend>(
+    backend: &mut B,
+    name: &str,
+    prev_name: &str,
+    snap_tag: &str,
+    role: &str,
+    next_commit_count: usize,
+) -> Result<()> {
+    backend.stop_container(name)?;
+    backend.commit_snapshot(name, snap_tag, name, role, next_commit_count)?;
+    backend.rename_container(name, prev_name)?;
+
+    if let Err(err) = backend.create_and_start_from_snapshot(snap_tag, name) {
+        let _ = backend.remove_partial_container(name);
+        backend.rename_container(prev_name, name)?;
+        return Err(err);
+    }
+
+    backend.remove_old_container(prev_name)?;
+    Ok(())
+}
+
+struct DockerReconcileBackend<'a> {
+    cfg: &'a Config,
+    runtime_role: &'a str,
+    gpu_mode: GpuMode,
+    config_hash: &'a str,
+    wayland_symlink: Option<&'a Path>,
+    xauth_dir: &'a Path,
+    session: &'a HostSession,
+    validated_folders: &'a [ValidatedFolder],
+    require_test_role: bool,
+    force_fail_create: bool,
+}
+
+impl<'a> ReconcileBackend for DockerReconcileBackend<'a> {
+    fn stop_container(&mut self, name: &str) -> Result<()> {
+        if let Some(info) = inspect_container(name)? {
+            assert_managed_labels(
+                ResourceKind::Container,
+                name,
+                &info.labels,
+                Some(&self.cfg.container_name),
+                self.require_test_role,
+            )?;
+            if info.running {
+                DockerCli::run_capture(&["stop".to_string(), name.to_string()])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_snapshot(
+        &mut self,
+        container: &str,
+        snap_tag: &str,
+        instance: &str,
+        role: &str,
+        commit_count: usize,
+    ) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        DockerCli::run_capture(&[
+            "commit".to_string(),
+            "--change".to_string(),
+            format!("LABEL {LABEL_MANAGED}=true"),
+            "--change".to_string(),
+            format!("LABEL {LABEL_ROLE}={role}"),
+            "--change".to_string(),
+            format!("LABEL {LABEL_INSTANCE}={instance}"),
+            "--change".to_string(),
+            format!("LABEL {LABEL_COMMIT_COUNT}={commit_count}"),
+            "--change".to_string(),
+            format!("LABEL {LABEL_CREATED_AT}={now}"),
+            container.to_string(),
+            snap_tag.to_string(),
+        ])?;
+        Ok(())
+    }
+
+    fn rename_container(&mut self, old_name: &str, new_name: &str) -> Result<()> {
+        DockerCli::run_capture(&[
+            "rename".to_string(),
+            old_name.to_string(),
+            new_name.to_string(),
+        ])?;
+        Ok(())
+    }
+
+    fn create_and_start_from_snapshot(&mut self, snap_tag: &str, _name: &str) -> Result<()> {
+        if self.force_fail_create {
+            // Deliberately create a container with an impossible command so partial cleanup + rollback is exercised live.
+            let _ = DockerCli::run_capture(&[
+                "run".to_string(),
+                "-d".to_string(),
+                "--name".to_string(),
+                self.cfg.container_name.clone(),
+                "--label".to_string(),
+                format!("{LABEL_MANAGED}=true"),
+                "--label".to_string(),
+                format!("{LABEL_ROLE}={}", self.runtime_role),
+                "--label".to_string(),
+                format!("{LABEL_INSTANCE}={}", self.cfg.container_name),
+                snap_tag.to_string(),
+                "/nonexistent-archboat-rollback-test-binary".to_string(),
+            ]);
+            return Err(ArchBoatError::DockerCommand {
+                command: "docker run (forced test failure)".to_string(),
+                message: "simulated container recreation failure for rollback test".to_string(),
+            });
+        }
+
+        let next_commits = self
+            .commit_count_from_tag(snap_tag)
+            .unwrap_or(1);
+        let hostname = host_uname_node();
+        let args = build_run_args(
+            &RunSpec {
+                config: self.cfg,
+                image_ref: snap_tag,
+                role: self.runtime_role,
+                instance: &self.cfg.container_name,
+                gpu_mode: self.gpu_mode,
+                commit_count: next_commits,
+                config_hash: self.config_hash,
+                wayland_symlink: self.wayland_symlink,
+                xauth_dir: self.xauth_dir,
+                session: self.session,
+                validated_folders: self.validated_folders,
+                extra_env: &[],
+            },
+            &hostname,
+        )?;
+        DockerCli::run_capture(&args)?;
+
+        let created = inspect_container(&self.cfg.container_name)?
+            .ok_or_else(|| ArchBoatError::Environment("recreated container disappeared".to_string()))?;
+        if !created.running {
+            return Err(ArchBoatError::Environment(format!(
+                "recreated container '{}' failed to stay running (status: {})",
+                self.cfg.container_name, created.status
+            )));
+        }
+        Ok(())
+    }
+
+    fn remove_partial_container(&mut self, name: &str) -> Result<()> {
+        remove_managed_container(name, Some(&self.cfg.container_name), self.require_test_role)
+    }
+
+    fn remove_old_container(&mut self, prev_name: &str) -> Result<()> {
+        remove_managed_container(
+            prev_name,
+            Some(&self.cfg.container_name),
+            self.require_test_role,
+        )
+    }
+}
+
+impl<'a> DockerReconcileBackend<'a> {
+    fn commit_count_from_tag(&self, snap_tag: &str) -> Option<usize> {
+        let (_, labels, _) = inspect_image(snap_tag).ok()??;
+        labels
+            .get(LABEL_COMMIT_COUNT)
+            .and_then(|s| s.parse::<usize>().ok())
+    }
+}
+
+fn validate_all_shared_folders(cfg: &Config) -> Result<Vec<ValidatedFolder>> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
+    let mut out = Vec::with_capacity(cfg.shared_folders.len());
+    for folder in &cfg.shared_folders {
+        let validated = validate_shared_folder(folder, &home, None)?;
+        if let Some(warn) = &validated.sensitive_warning {
+            eprintln!("{warn}");
+        }
+        out.push(validated);
+    }
+    Ok(out)
+}
+
+fn resolve_session(override_sess: Option<&HostSession>) -> HostSession {
+    override_sess.cloned().unwrap_or_else(detect_host_session)
+}
+
+fn build_base_image(cfg: &Config, base_role: &str, minimal_test: bool) -> Result<()> {
+    check_free_disk_gate(&docker_root_dir(), EST_IMAGE_BUILD_BYTES)?;
+    let (uid, gid) = current_uid_gid();
+    let dockerfile = if minimal_test {
+        render_minimal_test_dockerfile(uid, gid, base_role, &cfg.container_name)
+    } else {
+        render_dockerfile(uid, gid, base_role, &cfg.container_name, None)
+    };
+    let args = vec![
+        "build".to_string(),
+        "-t".to_string(),
+        cfg.image_name.clone(),
+        "--build-arg".to_string(),
+        format!("UID={uid}"),
+        "--build-arg".to_string(),
+        format!("GID={gid}"),
+        "-".to_string(),
+    ];
+    DockerCli::run_streaming_build(&args, &dockerfile)
+}
+
+fn ensure_managed_volume(cfg: &Config, vol_role: &str) -> Result<()> {
+    if let Some(labels) = inspect_volume_labels(&cfg.home_volume)? {
+        assert_managed_labels(
+            ResourceKind::Volume,
+            &cfg.home_volume,
+            &labels,
+            None,
+            vol_role.starts_with("test"),
+        )?;
+        return Ok(());
+    }
+
+    DockerCli::run_capture(&[
+        "volume".to_string(),
+        "create".to_string(),
+        "--label".to_string(),
+        format!("{LABEL_MANAGED}=true"),
+        "--label".to_string(),
+        format!("{LABEL_ROLE}={vol_role}"),
+        "--label".to_string(),
+        format!("{LABEL_INSTANCE}={}", cfg.home_volume),
+        cfg.home_volume.clone(),
+    ])?;
+    Ok(())
+}
+
+pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
+    ensure_no_unlabeled_collisions(cfg, true, true)?;
+    if inspect_container(&cfg.container_name)?.is_some() {
+        return Err(ArchBoatError::Environment(format!(
+            "Container '{}' already exists. Use 'archboat start' or 'archboat destroy' first.",
+            cfg.container_name
+        )));
+    }
+
+    let base_role = if opts.is_test { "test-base" } else { "base" };
+    let runtime_role = if opts.is_test { "test" } else { "runtime" };
+    let vol_role = if opts.is_test { "test" } else { "home" };
+
+    if opts.rebuild_image || inspect_image(&cfg.image_name)?.is_none() {
+        build_base_image(cfg, base_role, opts.is_test && opts.minimal_test_image)?;
+    }
+
+    ensure_managed_volume(cfg, vol_role)?;
+
+    let session = resolve_session(opts.session_override.as_ref());
+    let validated_folders = validate_all_shared_folders(cfg)?;
+    let _ = refresh_xauth(&session, &paths.xauth_dir)?;
+
+    let wl_link = wayland_symlink_path(paths);
+    let wl_mount = if session.wayland_socket_exists {
+        if let Some(wl_sock) = &session.wayland_socket {
+            atomic_update_wayland_symlink(wl_sock, &wl_link)?;
+            Some(wl_link.as_path())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let gpu_mode = opts.gpu_mode_override.unwrap_or_else(detect_gpu_mode);
+    let dri_gids = sorted_dri_gids(&session);
+    let cfg_hash = compute_config_hash(
+        cfg,
+        gpu_mode,
+        &dri_gids,
+        wl_mount.is_some(),
+        session.display.is_some(),
+        session.pulse_socket_exists,
+        &validated_folders,
+    );
+    let extra_refs: Vec<(&str, &str)> = opts
+        .extra_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let hostname = host_uname_node();
+
+    let run_args = build_run_args(
+        &RunSpec {
+            config: cfg,
+            image_ref: &cfg.image_name,
+            role: runtime_role,
+            instance: &cfg.container_name,
+            gpu_mode,
+            commit_count: 0,
+            config_hash: &cfg_hash,
+            wayland_symlink: wl_mount,
+            xauth_dir: &paths.xauth_dir,
+            session: &session,
+            validated_folders: &validated_folders,
+            extra_env: &extra_refs,
+        },
+        &hostname,
+    )?;
+    DockerCli::run_capture(&run_args)?;
+
+    save_runtime_mount_state(paths, &cfg.container_name, &capture_runtime_mount_state(&session))?;
+    let _ = append_log(
+        &paths.logs_dir,
+        "INFO",
+        &format!(
+            "Created container '{}' (gpu_mode={})",
+            cfg.container_name,
+            gpu_mode.as_str()
+        ),
+    );
+    Ok(())
+}
+
+pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSession> {
+    ensure_no_unlabeled_collisions(cfg, false, false)?;
+
+    let mut session = resolve_session(opts.session_override.as_ref());
+    if opts.wait_for_session && opts.session_override.is_none() {
+        let rt = session.runtime_dir.clone().ok_or_else(|| {
+            ArchBoatError::Environment("XDG_RUNTIME_DIR is not set".to_string())
+        })?;
+        let _ = wait_for_session_sockets(&rt, Duration::from_secs(30))?;
+        session = detect_host_session();
+    }
+
+    let info = inspect_container(&cfg.container_name)?.ok_or_else(|| {
+        ArchBoatError::Environment(format!(
+            "Container '{}' does not exist. Run 'archboat create' first.",
+            cfg.container_name
+        ))
+    })?;
+    assert_managed_labels(
+        ResourceKind::Container,
+        &cfg.container_name,
+        &info.labels,
+        Some(&cfg.container_name),
+        opts.is_test,
+    )?;
+
+    let validated_folders = validate_all_shared_folders(cfg)?;
+    let gpu_mode = opts.gpu_mode_override.unwrap_or_else(detect_gpu_mode);
+    let dri_gids = sorted_dri_gids(&session);
+    let wl_link = wayland_symlink_path(paths);
+    let wl_mount = if session.wayland_socket_exists {
+        Some(wl_link.as_path())
+    } else {
+        None
+    };
+
+    let desired_hash = compute_config_hash(
+        cfg,
+        gpu_mode,
+        &dri_gids,
+        wl_mount.is_some(),
+        session.display.is_some(),
+        session.pulse_socket_exists,
+        &validated_folders,
+    );
+    let drift = needs_reconciliation(&info, &desired_hash);
+
+    if info.running {
+        if let Some(saved) = load_runtime_mount_state(paths, &cfg.container_name) {
+            if let Some(reason) = detect_stale_mount(&saved, &session) {
+                if opts.headless_menu {
+                    let msg = format!("{reason}. Restart ArchBoat when ready.");
+                    let _ = append_log(&paths.logs_dir, "WARN", &msg);
+                    send_desktop_notification("ArchBoat session socket stale", &msg, false);
+                    return Err(ArchBoatError::Environment(msg));
+                }
+                if !opts.restart_if_stale {
+                    return Err(ArchBoatError::ConfirmationRequired(
+                        cfg.container_name.clone(),
+                        format!(
+                            "{reason}. Restarting '{}' will close any running apps inside it.",
+                            cfg.container_name
+                        ),
+                    ));
+                }
+                if let Some(wl_sock) = &session.wayland_socket {
+                    if session.wayland_socket_exists {
+                        atomic_update_wayland_symlink(wl_sock, &wl_link)?;
+                    }
+                }
+                let _ = refresh_xauth(&session, &paths.xauth_dir)?;
+                DockerCli::run_capture(&["stop".to_string(), cfg.container_name.clone()])?;
+                DockerCli::run_capture(&["start".to_string(), cfg.container_name.clone()])?;
+                save_runtime_mount_state(
+                    paths,
+                    &cfg.container_name,
+                    &capture_runtime_mount_state(&session),
+                )?;
+            }
+        }
+        if !drift && !opts.force_fail_recreate_for_test {
+            return Ok(session);
+        }
+        if !opts.restart_if_stale {
+            return Err(ArchBoatError::ConfirmationRequired(
+                cfg.container_name.clone(),
+                format!(
+                    "Container '{}' configuration/GPU mode changed and requires recreation (which will close running apps).",
+                    cfg.container_name
+                ),
+            ));
+        }
+    }
+
+    if let Some(wl_sock) = &session.wayland_socket {
+        if session.wayland_socket_exists {
+            atomic_update_wayland_symlink(wl_sock, &wl_link)?;
+        }
+    }
+    let _ = refresh_xauth(&session, &paths.xauth_dir)?;
+
+    if drift || opts.force_fail_recreate_for_test {
+        let cur_commits = info
+            .labels
+            .get(LABEL_COMMIT_COUNT)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        check_commit_cap(cur_commits, cfg.max_commit_layers)?;
+        check_free_disk_gate(&docker_root_dir(), EST_COMMIT_BYTES)?;
+
+        let next_commits = cur_commits + 1;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let snap_role = if opts.is_test {
+            "test-snapshot"
+        } else {
+            "snapshot"
+        };
+        let runtime_role = if opts.is_test { "test" } else { "runtime" };
+        let snap_tag = format!("{}-snapshot:{}-{}", cfg.container_name, ts, next_commits);
+        let prev_name = format!("{}-prev-{}", cfg.container_name, ts);
+
+        let mut backend = DockerReconcileBackend {
+            cfg,
+            runtime_role,
+            gpu_mode,
+            config_hash: &desired_hash,
+            wayland_symlink: wl_mount,
+            xauth_dir: &paths.xauth_dir,
+            session: &session,
+            validated_folders: &validated_folders,
+            require_test_role: opts.is_test,
+            force_fail_create: opts.force_fail_recreate_for_test,
+        };
+        reconcile_with_rollback(
+            &mut backend,
+            &cfg.container_name,
+            &prev_name,
+            &snap_tag,
+            snap_role,
+            next_commits,
+        )?;
+
+        let snaps = list_managed_snapshots(&cfg.container_name, snap_role)?;
+        for obsolete_id in select_snapshots_to_prune(
+            &snaps,
+            &cfg.container_name,
+            snap_role,
+            cfg.max_snapshots,
+        ) {
+            remove_managed_image(&obsolete_id, Some(&cfg.container_name), opts.is_test)?;
+        }
+    } else if !info.running {
+        DockerCli::run_capture(&["start".to_string(), cfg.container_name.clone()])?;
+    }
+
+    save_runtime_mount_state(paths, &cfg.container_name, &capture_runtime_mount_state(&session))?;
+    Ok(session)
+}
+
+pub fn stop(cfg: &Config, require_test_role: bool) -> Result<()> {
+    let Some(info) = inspect_container(&cfg.container_name)? else {
+        return Ok(());
+    };
+    assert_managed_labels(
+        ResourceKind::Container,
+        &cfg.container_name,
+        &info.labels,
+        Some(&cfg.container_name),
+        require_test_role,
+    )?;
+    if info.running {
+        DockerCli::run_capture(&["stop".to_string(), cfg.container_name.clone()])?;
+    }
+    Ok(())
+}
+
+pub fn enter(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<i32> {
+    let cmd = vec!["bash".to_string(), "-l".to_string()];
+    exec_internal(paths, cfg, false, true, false, opts, &cmd)
+}
+
+pub fn exec_in_container(
+    paths: &Paths,
+    cfg: &Config,
+    prime: bool,
+    detached: bool,
+    opts: &StartOptions,
+    cmd: &[String],
+) -> Result<i32> {
+    exec_internal(paths, cfg, prime, false, detached, opts, cmd)
+}
+
+fn exec_internal(
+    paths: &Paths,
+    cfg: &Config,
+    prime: bool,
+    interactive_tty: bool,
+    detached: bool,
+    opts: &StartOptions,
+    cmd: &[String],
+) -> Result<i32> {
+    let session = start(paths, cfg, opts)?;
+    let has_xauth_file = refresh_xauth(&session, &paths.xauth_dir)?;
+    let args = build_exec_args(&ExecSpec {
+        container_name: &cfg.container_name,
+        interactive_tty,
+        detached,
+        prime,
+        session: &session,
+        has_xauth_file,
+        command: cmd,
+    })?;
+    DockerCli::run_inherit(&args)
+}
+
+pub fn status(paths: &Paths, cfg: &Config) -> Result<LifecycleStatus> {
+    ensure_no_unlabeled_collisions(cfg, false, true)?;
+    let info = inspect_container(&cfg.container_name)?;
+    let vol_labels = inspect_volume_labels(&cfg.home_volume)?;
+    let session = detect_host_session();
+    let validated = validate_all_shared_folders(cfg).unwrap_or_default();
+    let gpu_mode = detect_gpu_mode();
+    let dri_gids = sorted_dri_gids(&session);
+    let desired_hash = compute_config_hash(
+        cfg,
+        gpu_mode,
+        &dri_gids,
+        session.wayland_socket_exists,
+        session.display.is_some(),
+        session.pulse_socket_exists,
+        &validated,
+    );
+
+    let systemd_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|c| c.join("systemd/user"))
+        .unwrap_or_else(|| PathBuf::from("/nonexistent"));
+    let autostart_enabled = is_autostart_enabled(&systemd_dir);
+
+    let snap_role = "snapshot";
+    let snapshot_count = list_managed_snapshots(&cfg.container_name, snap_role)
+        .map(|s| s.len())
+        .unwrap_or(0);
+
+    let (
+        container_exists,
+        container_running,
+        container_status,
+        restart_policy,
+        c_gpu_mode,
+        commit_count,
+        needs_rec,
+        stale_reason,
+    ) = match info {
+        Some(c) => {
+            let commits = c
+                .labels
+                .get(LABEL_COMMIT_COUNT)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let stale = if c.running {
+                load_runtime_mount_state(paths, &cfg.container_name)
+                    .and_then(|saved| detect_stale_mount(&saved, &session))
+                    .map(|r| r.to_string())
+            } else {
+                None
+            };
+            (
+                true,
+                c.running,
+                c.status.clone(),
+                Some(c.restart_policy.clone()),
+                c.labels.get(LABEL_GPU_MODE).cloned(),
+                commits,
+                needs_reconciliation(&c, &desired_hash),
+                stale,
+            )
+        }
+        None => (false, false, "not created".to_string(), None, None, 0, false, None),
+    };
+
+    Ok(LifecycleStatus {
+        container_exists,
+        container_running,
+        container_status,
+        restart_policy,
+        gpu_mode: c_gpu_mode,
+        commit_count,
+        snapshot_count,
+        home_volume_exists: vol_labels.is_some(),
+        home_volume_managed: vol_labels
+            .as_ref()
+            .and_then(|l| l.get(LABEL_MANAGED))
+            .map(String::as_str)
+            == Some("true"),
+        needs_reconciliation: needs_rec,
+        stale_mount_reason: stale_reason,
+        autostart_enabled,
+    })
+}
+
+pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
+    ensure_no_unlabeled_collisions(cfg, true, true)?;
+    let start_opts = StartOptions {
+        is_test: opts.is_test,
+        session_override: opts.session_override.clone(),
+        ..Default::default()
+    };
+
+    if opts.rebuild_image {
+        if !opts.confirm_rebuild {
+            return Err(ArchBoatError::ConfirmationRequired(
+                cfg.container_name.clone(),
+                "Rebuilding/flattening recreates the container from base image and WILL discard manual edits in /etc, /usr/local, and elsewhere outside /home/dev. Confirm with --yes-rebuild."
+                    .to_string(),
+            ));
+        }
+        check_free_disk_gate(&docker_root_dir(), EST_IMAGE_BUILD_BYTES)?;
+        let base_role = if opts.is_test { "test-base" } else { "base" };
+        let snap_role = if opts.is_test { "test-snapshot" } else { "snapshot" };
+        build_base_image(cfg, base_role, false)?;
+
+        if let Some(info) = inspect_container(&cfg.container_name)? {
+            assert_managed_labels(
+                ResourceKind::Container,
+                &cfg.container_name,
+                &info.labels,
+                Some(&cfg.container_name),
+                opts.is_test,
+            )?;
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let prev_name = format!("{}-prev-{}", cfg.container_name, ts);
+            if info.running {
+                DockerCli::run_capture(&["stop".to_string(), cfg.container_name.clone()])?;
+            }
+            DockerCli::run_capture(&[
+                "rename".to_string(),
+                cfg.container_name.clone(),
+                prev_name.clone(),
+            ])?;
+            let create_res = create(
+                paths,
+                cfg,
+                &CreateOptions {
+                    rebuild_image: false,
+                    is_test: opts.is_test,
+                    session_override: opts.session_override.clone(),
+                    ..Default::default()
+                },
+            );
+            if let Err(err) = create_res {
+                let _ = remove_managed_container(
+                    &cfg.container_name,
+                    Some(&cfg.container_name),
+                    opts.is_test,
+                );
+                let _ = DockerCli::run_capture(&[
+                    "rename".to_string(),
+                    prev_name,
+                    cfg.container_name.clone(),
+                ]);
+                return Err(err);
+            }
+            remove_managed_container(&prev_name, Some(&cfg.container_name), opts.is_test)?;
+        } else {
+            create(
+                paths,
+                cfg,
+                &CreateOptions {
+                    rebuild_image: false,
+                    is_test: opts.is_test,
+                    session_override: opts.session_override.clone(),
+                    ..Default::default()
+                },
+            )?;
+        }
+
+        let snaps = list_managed_snapshots(&cfg.container_name, snap_role)?;
+        for obsolete_id in select_snapshots_to_prune(&snaps, &cfg.container_name, snap_role, 0) {
+            remove_managed_image(&obsolete_id, Some(&cfg.container_name), opts.is_test)?;
+        }
+        return Ok(());
+    }
+
+    let _ = start(paths, cfg, &start_opts)?;
+    DockerCli::run_capture(&[
+        "exec".to_string(),
+        cfg.container_name.clone(),
+        "sudo".to_string(),
+        "pacman".to_string(),
+        "-Syu".to_string(),
+        "--noconfirm".to_string(),
+    ])?;
+    Ok(())
+}
+
+pub fn destroy(
+    paths: &Paths,
+    cfg: &Config,
+    purge_home: bool,
+    confirmed_volume_name: Option<&str>,
+    require_test_role: bool,
+) -> Result<()> {
+    remove_managed_container(
+        &cfg.container_name,
+        Some(&cfg.container_name),
+        require_test_role,
+    )?;
+    remove_runtime_mount_state(paths, &cfg.container_name);
+
+    if purge_home {
+        if confirmed_volume_name != Some(cfg.home_volume.as_str()) {
+            return Err(ArchBoatError::ConfirmationRequired(
+                cfg.home_volume.clone(),
+                format!(
+                    "Deleting volume '{}' will permanently erase /home/dev. Confirm by passing volume name.",
+                    cfg.home_volume
+                ),
+            ));
+        }
+        // Strictly check archboat.managed=true label; NEVER delete an unlabeled volume even if name matches config.
+        remove_managed_volume(&cfg.home_volume, Some(&cfg.home_volume), require_test_role)?;
+        let wl = wayland_symlink_path(paths);
+        if fs::symlink_metadata(&wl).is_ok() {
+            let _ = fs::remove_file(wl);
+        }
+    }
+    Ok(())
+}
+
+/// Remove a specific snapshot image (strictly label-checked) — exported for integration tests & cleanup.
+pub fn delete_managed_snapshot(
+    image_id: &str,
+    instance: &str,
+    require_test_role: bool,
+) -> Result<()> {
+    remove_managed_image(image_id, Some(instance), require_test_role)
+}
+
+#[allow(dead_code)]
+fn _unused_btreemap(_m: BTreeMap<String, String>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionType;
+    use std::os::unix::net::UnixListener;
+    use tempfile::tempdir;
+
+    fn make_snap(
+        id: &str,
+        parent: &str,
+        inst: &str,
+        role: &str,
+        ts: i64,
+        commits: usize,
+    ) -> SnapshotImage {
+        let mut labels = BTreeMap::new();
+        labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
+        labels.insert(LABEL_INSTANCE.to_string(), inst.to_string());
+        labels.insert(LABEL_ROLE.to_string(), role.to_string());
+        labels.insert(LABEL_COMMIT_COUNT.to_string(), commits.to_string());
+        SnapshotImage {
+            id: id.to_string(),
+            repo_tags: vec![],
+            parent_id: parent.to_string(),
+            created_at_epoch: ts,
+            commit_count: commits,
+            labels,
+        }
+    }
+
+    #[test]
+    fn test_atomic_wayland_symlink_requires_live_socket_and_replaces_atomically() {
+        let tmp = tempdir().unwrap();
+        let sock_a = tmp.path().join("sock-a");
+        let sock_b = tmp.path().join("sock-b");
+        let dead_sock = tmp.path().join("dead-sock");
+        let link = tmp.path().join("wayland-sock");
+
+        std::fs::write(&dead_sock, b"not a socket").unwrap();
+        assert!(atomic_update_wayland_symlink(&dead_sock, &link).is_err());
+        assert!(!link.exists());
+
+        let unbound_path = tmp.path().join("unbound-sock");
+        {
+            use std::os::unix::io::AsRawFd;
+            let l = UnixListener::bind(&unbound_path).unwrap();
+            // Shut down listener explicitly so parallel test Command::new fork() windows cannot hold the listen state alive.
+            unsafe {
+                libc::shutdown(l.as_raw_fd(), libc::SHUT_RDWR);
+            }
+        }
+        assert!(atomic_update_wayland_symlink(&unbound_path, &link).is_err());
+
+        let _la = UnixListener::bind(&sock_a).unwrap();
+        let _lb = UnixListener::bind(&sock_b).unwrap();
+        atomic_update_wayland_symlink(&sock_a, &link).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), sock_a);
+
+        atomic_update_wayland_symlink(&sock_b, &link).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), sock_b);
+    }
+
+    #[test]
+    fn test_stale_mount_detection_handles_wayland_same_new_and_pulse_dir() {
+        let tmp = tempdir().unwrap();
+        let rt = tmp.path().join("rt");
+        let pulse_dir = rt.join("pulse");
+        std::fs::create_dir_all(&pulse_dir).unwrap();
+        let wl1 = rt.join("wayland-1");
+        let ps = pulse_dir.join("native");
+        let l_wl1 = UnixListener::bind(&wl1).unwrap();
+        let l_ps1 = UnixListener::bind(&ps).unwrap();
+
+        let make_sess = |wl_path: PathBuf| HostSession {
+            session_type: SessionType::Wayland,
+            desktop: Some("Hyprland".to_string()),
+            runtime_dir: Some(rt.clone()),
+            wayland_display: wl_path.file_name().map(|n| n.to_string_lossy().to_string()),
+            wayland_socket: Some(wl_path.clone()),
+            wayland_socket_exists: wl_path.exists(),
+            display: Some(":1".to_string()),
+            x11_socket: None,
+            x11_socket_exists: false,
+            xauthority: None,
+            pulse_socket: Some(ps.clone()),
+            pulse_socket_exists: ps.exists(),
+            graphical_session_active: Some(true),
+            dri_devices: vec![],
+        };
+
+        let sess1 = make_sess(wl1.clone());
+        let saved = capture_runtime_mount_state(&sess1);
+        assert_eq!(detect_stale_mount(&saved, &sess1), None);
+
+        drop(l_ps1);
+        std::fs::remove_file(&ps).unwrap();
+        let _l_ps2 = UnixListener::bind(&ps).unwrap();
+        assert_eq!(detect_stale_mount(&saved, &make_sess(wl1.clone())), None);
+
+        drop(l_wl1);
+        std::fs::remove_file(&wl1).unwrap();
+        let _l_wl1_new = UnixListener::bind(&wl1).unwrap();
+        assert!(matches!(
+            detect_stale_mount(&saved, &make_sess(wl1.clone())),
+            Some(StaleMountReason::WaylandReplacedSamePath(_))
+        ));
+
+        let wl0 = rt.join("wayland-0");
+        let _l_wl0 = UnixListener::bind(&wl0).unwrap();
+        assert!(matches!(
+            detect_stale_mount(&saved, &make_sess(wl0)),
+            Some(StaleMountReason::WaylandSwitchedNewPath { .. })
+        ));
+
+        let saved2 = capture_runtime_mount_state(&make_sess(wl1.clone()));
+        let pulse_moved = rt.join("pulse-old");
+        std::fs::rename(&pulse_dir, &pulse_moved).unwrap();
+        std::fs::create_dir_all(&pulse_dir).unwrap();
+        let _l_ps3 = UnixListener::bind(&ps).unwrap();
+        assert!(matches!(
+            detect_stale_mount(&saved2, &make_sess(wl1)),
+            Some(StaleMountReason::PulseDirRecreated(_))
+        ));
+    }
+
+    #[test]
+    fn test_snapshot_pruning_filters_by_instance_and_role_and_orders_child_first() {
+        let snaps = vec![
+            make_snap("id1", "base", "archboat", "snapshot", 100, 1),
+            make_snap("id2", "id1", "archboat", "snapshot", 200, 2),
+            make_snap("id3", "id2", "archboat", "snapshot", 300, 3),
+            make_snap("other-inst", "base", "archboat-it-99", "snapshot", 50, 1),
+            make_snap("test-snap", "base", "archboat", "test-snapshot", 50, 1),
+        ];
+
+        let to_prune = select_snapshots_to_prune(&snaps, "archboat", "snapshot", 1);
+        assert_eq!(to_prune, vec!["id2".to_string(), "id1".to_string()]);
+    }
+
+    #[test]
+    fn test_commit_cap_of_8_never_auto_flattens() {
+        assert!(check_commit_cap(7, 8).is_ok());
+        let err = check_commit_cap(8, 8).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("/etc") || msg.contains("rebuild") || msg.contains("confirmation"));
+    }
+
+    #[test]
+    fn test_needs_reconciliation_only_on_config_hash_change() {
+        let mut labels = BTreeMap::new();
+        labels.insert(LABEL_CONFIG_HASH.to_string(), "hash_a".to_string());
+        let info = ContainerInspectInfo {
+            id: "123".to_string(),
+            name: "archboat".to_string(),
+            running: false,
+            status: "exited".to_string(),
+            image_id: "img".to_string(),
+            restart_policy: "no".to_string(),
+            labels,
+        };
+        assert!(!needs_reconciliation(&info, "hash_a"));
+        assert!(needs_reconciliation(&info, "hash_b"));
+    }
+
+    struct MockBackend {
+        fail_create: bool,
+        events: Vec<String>,
+        current_container: Option<String>,
+        snapshots: Vec<String>,
+    }
+
+    impl ReconcileBackend for MockBackend {
+        fn stop_container(&mut self, name: &str) -> Result<()> {
+            self.events.push(format!("stop:{name}"));
+            Ok(())
+        }
+        fn commit_snapshot(
+            &mut self,
+            c: &str,
+            snap: &str,
+            _i: &str,
+            _r: &str,
+            _n: usize,
+        ) -> Result<()> {
+            self.events.push(format!("commit:{c}->{snap}"));
+            self.snapshots.push(snap.to_string());
+            Ok(())
+        }
+        fn rename_container(&mut self, old: &str, new: &str) -> Result<()> {
+            self.events.push(format!("rename:{old}->{new}"));
+            if self.current_container.as_deref() == Some(old) {
+                self.current_container = Some(new.to_string());
+            }
+            Ok(())
+        }
+        fn create_and_start_from_snapshot(&mut self, snap: &str, name: &str) -> Result<()> {
+            self.events.push(format!("create:{snap}->{name}"));
+            if self.fail_create {
+                return Err(crate::ArchBoatError::DockerCommand {
+                    command: "run".to_string(),
+                    message: "simulated failure".to_string(),
+                });
+            }
+            self.current_container = Some(name.to_string());
+            Ok(())
+        }
+        fn remove_partial_container(&mut self, name: &str) -> Result<()> {
+            self.events.push(format!("rm_partial:{name}"));
+            Ok(())
+        }
+        fn remove_old_container(&mut self, prev: &str) -> Result<()> {
+            self.events.push(format!("rm_old:{prev}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_reconcile_rollback_restores_old_name_and_keeps_snapshot() {
+        let mut backend = MockBackend {
+            fail_create: true,
+            events: vec![],
+            current_container: Some("archboat-it".to_string()),
+            snapshots: vec![],
+        };
+        let res = reconcile_with_rollback(
+            &mut backend,
+            "archboat-it",
+            "archboat-it-prev-1",
+            "archboat-it-snap:1",
+            "test-snapshot",
+            1,
+        );
+        assert!(res.is_err());
+        assert_eq!(backend.current_container.as_deref(), Some("archboat-it"));
+        assert_eq!(backend.snapshots, vec!["archboat-it-snap:1".to_string()]);
+        assert!(!backend.events.iter().any(|e| e.starts_with("rm_old:")));
+    }
+
+    #[test]
+    fn test_update_rebuild_requires_explicit_confirmation() {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::from_roots(tmp.path(), tmp.path());
+        let cfg = Config::default();
+        // Should return ConfirmationRequired before inspecting Docker if rebuild not confirmed?
+        // Actually check_unlabeled runs if daemon reachable, or confirmation checks cleanly.
+        let opts = UpdateOptions {
+            rebuild_image: true,
+            confirm_rebuild: false,
+            ..Default::default()
+        };
+        let err = update(&paths, &cfg, &opts).unwrap_err();
+        assert!(
+            matches!(err, ArchBoatError::ConfirmationRequired(_, _))
+                || matches!(err, ArchBoatError::UnmanagedResource { .. })
+        );
+    }
+}

@@ -80,6 +80,17 @@ fn is_socket_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Check that `path` resolves to an existing Unix domain socket with an active listener.
+pub fn is_live_unix_socket(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() {
+        return false;
+    }
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
 fn read_sysfs_gpu_info(sysfs_drm: &Path, node_name: &str) -> (GpuVendor, Option<String>) {
     let dev_dir = sysfs_drm.join(node_name).join("device");
     let vendor = std::fs::read_to_string(dev_dir.join("vendor"))
