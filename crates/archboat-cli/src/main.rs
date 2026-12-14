@@ -5,12 +5,14 @@ use std::process::ExitCode;
 use archboat_core::autostart;
 use archboat_core::config::{Config, Paths};
 use archboat_core::desktop;
+use archboat_core::desktop_session::{self, DesktopStatus};
 use archboat_core::doctor::{run_checks, CheckStatus, DoctorReport};
 use archboat_core::lifecycle::{
     self, CreateOptions, LifecycleStatus, StartOptions, UpdateOptions,
 };
 use archboat_core::logs::read_recent_logs;
 use archboat_core::packages::{self, AurPreview, ReviewedApproval};
+use archboat_core::security::{self, NetworkMode, OperatingMode};
 use archboat_core::ArchBoatError;
 use clap::{Parser, Subcommand};
 
@@ -111,6 +113,16 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Manage Hardened Rough-Use Mode, network/resource limits, resets, and snapshots
+    Sandbox {
+        #[command(subcommand)]
+        action: SandboxAction,
+    },
+    /// Manage the persistent XFCE4 + TigerVNC virtual desktop session
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopAction,
+    },
     /// View recent ArchBoat logs
     Logs {
         #[arg(long, default_value_t = 50)]
@@ -165,6 +177,79 @@ enum AppAction {
     Sync,
 }
 
+#[derive(Debug, Subcommand)]
+enum SandboxAction {
+    /// Show current operating mode, security limits, and container security posture
+    Status,
+    /// Enable Hardened Rough-Use Mode (non-root, cap-drop ALL, nnp, pids/cpu/ram limits, no host mounts)
+    Enable,
+    /// Disable Hardened Mode (return to Normal Mode)
+    Disable,
+    /// Reset container rootfs to clean base image (preserves /home/dev unless --purge-home)
+    Reset {
+        #[arg(long)]
+        purge_home: bool,
+        #[arg(long)]
+        yes_delete_home: Option<String>,
+        #[arg(long)]
+        rebuild_image: bool,
+    },
+    /// Manage named sandbox snapshots
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotAction,
+    },
+    /// Configure sandbox network access
+    Network {
+        #[command(subcommand)]
+        action: NetAction,
+    },
+    /// View or update sandbox resource and filesystem limits
+    Limits {
+        #[arg(long)]
+        memory: Option<String>,
+        #[arg(long)]
+        cpus: Option<f64>,
+        #[arg(long)]
+        pids: Option<u32>,
+        #[arg(long)]
+        readonly: Option<bool>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SnapshotAction {
+    Create { name: String },
+    List,
+    Restore { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum NetAction {
+    Enable,
+    Disable,
+}
+
+#[derive(Debug, Subcommand)]
+enum DesktopAction {
+    /// Install XFCE4 + TigerVNC desktop packages inside the container
+    Install,
+    /// Start the virtual desktop session (Xvnc :99 + XFCE4)
+    Start,
+    /// Stop the virtual desktop session
+    Stop,
+    /// Restart the virtual desktop session
+    Restart,
+    /// Show virtual desktop installation, runtime, GPU, and audio status
+    Status,
+    /// Disable desktop mode and remove desktop-packages.toml
+    Uninstall,
+    /// View or update the virtual desktop resolution (<W>x<H>)
+    Resolution { res: Option<String> },
+    /// Open the virtual desktop viewer (archboat-gui --desktop)
+    Open,
+}
+
 fn format_doctor_report(report: &DoctorReport) -> String {
     use std::fmt::Write;
 
@@ -175,6 +260,7 @@ fn format_doctor_report(report: &DoctorReport) -> String {
             CheckStatus::Pass => "PASS",
             CheckStatus::Warn => "WARN",
             CheckStatus::Fail => "FAIL",
+            CheckStatus::NotApplicable => "N/A",
         };
         let _ = writeln!(out, "[{badge}] {}: {}", check.name, check.summary);
         for detail in &check.details {
@@ -233,6 +319,28 @@ fn format_lifecycle_status(st: &LifecycleStatus) -> String {
         "  Autostart: {}",
         if st.autostart_enabled { "enabled" } else { "disabled" }
     );
+    out
+}
+
+fn format_desktop_status(st: &DesktopStatus) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "ArchBoat Desktop Status");
+    let _ = writeln!(out, "  Installed:    {}", st.installed);
+    let _ = writeln!(out, "  Running:      {}", st.running);
+    let _ = writeln!(out, "  Socket ready: {}", st.socket_ready);
+    if let Some(sock) = &st.host_socket_path {
+        let _ = writeln!(out, "  Host socket:  {}", sock.display());
+    }
+    let _ = writeln!(out, "  Resolution:   {}", st.resolution);
+    let _ = writeln!(out, "  Backend:      {}", st.backend);
+    let _ = writeln!(
+        out,
+        "  GPU renderer: {}",
+        st.gpu_renderer.as_deref().unwrap_or("none")
+    );
+    let _ = writeln!(out, "  Audio ready:  {}", st.audio_ready);
     out
 }
 
@@ -545,6 +653,8 @@ fn run_cli(cli: Cli) -> ExitCode {
         }
         Commands::Pkg { action } => handle_pkg_action(&paths, &cfg, action),
         Commands::App { action } => handle_app_action(&paths, &mut cfg, action),
+        Commands::Sandbox { action } => handle_sandbox_action(&paths, &mut cfg, action),
+        Commands::Desktop { action } => handle_desktop_action(&paths, &mut cfg, action),
         Commands::Launch {
             app_id,
             prime,
@@ -667,6 +777,315 @@ fn write_stdout_line(line: &str) -> io::Result<bool> {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+fn handle_sandbox_action(paths: &Paths, cfg: &mut Config, action: SandboxAction) -> ExitCode {
+    match action {
+        SandboxAction::Status => {
+            println!("Operating Mode: {}", cfg.mode.as_str());
+            println!("Network Mode:   {}", cfg.sandbox.network.as_str());
+            println!("Read-Only Root: {}", cfg.sandbox.read_only_rootfs);
+            println!(
+                "Limits:         mem={}, cpus={}, pids={}",
+                cfg.sandbox.memory_limit,
+                cfg.sandbox
+                    .cpus
+                    .map(|c| format!("{c}"))
+                    .unwrap_or_else(|| "unlimited".to_string()),
+                cfg.sandbox.pids_limit
+            );
+            let report = run_checks(paths);
+            for chk in report
+                .checks
+                .into_iter()
+                .filter(|c| c.id.starts_with("sec_"))
+            {
+                let badge = match chk.status {
+                    CheckStatus::Pass => "PASS",
+                    CheckStatus::Warn => "WARN",
+                    CheckStatus::Fail => "FAIL",
+                    CheckStatus::NotApplicable => "N/A",
+                };
+                println!("  [{badge}] {}: {}", chk.name, chk.summary);
+            }
+            ExitCode::SUCCESS
+        }
+        SandboxAction::Enable => {
+            cfg.mode = OperatingMode::Hardened;
+            if let Err(e) = security::validate_sandbox_config(&cfg.sandbox) {
+                eprintln!("Error: {e}");
+                return ExitCode::FAILURE;
+            }
+            if let Err(e) = cfg.save(&paths.config_file) {
+                eprintln!("Error saving config: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "Hardened Mode enabled (network={}, ro_rootfs={}, pids={}, mem={}).",
+                cfg.sandbox.network.as_str(),
+                cfg.sandbox.read_only_rootfs,
+                cfg.sandbox.pids_limit,
+                cfg.sandbox.memory_limit
+            );
+            println!("Run 'archboat start' (and confirm reconciliation) or 'archboat sandbox reset' to apply to the container.");
+            ExitCode::SUCCESS
+        }
+        SandboxAction::Disable => {
+            cfg.mode = OperatingMode::Normal;
+            if let Err(e) = cfg.save(&paths.config_file) {
+                eprintln!("Error saving config: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!("Normal Mode enabled. Run 'archboat start' (and confirm reconciliation) to apply.");
+            ExitCode::SUCCESS
+        }
+        SandboxAction::Reset {
+            purge_home,
+            yes_delete_home,
+            rebuild_image,
+        } => {
+            let mut confirmed = yes_delete_home;
+            if purge_home && confirmed.is_none() && io::stdin().is_terminal() {
+                confirmed = prompt_line(&format!(
+                    "Type '{}' to confirm erasing /home/dev: ",
+                    cfg.home_volume
+                ));
+            }
+            let opts = CreateOptions {
+                rebuild_image,
+                ..Default::default()
+            };
+            match lifecycle::sandbox_reset(paths, cfg, purge_home, confirmed.as_deref(), &opts) {
+                Ok(()) => {
+                    println!(
+                        "Container '{}' reset from '{}' (purge_home={purge_home}).",
+                        cfg.container_name, cfg.image_name
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error resetting sandbox: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SandboxAction::Snapshot { action } => match action {
+            SnapshotAction::Create { name } => {
+                match lifecycle::sandbox_snapshot_create(paths, cfg, &name, false) {
+                    Ok(snap) => {
+                        println!("Created snapshot '{}' ({})", snap.name, snap.tag);
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("Error creating snapshot: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            SnapshotAction::List => match lifecycle::sandbox_snapshot_list(cfg, false) {
+                Ok(snaps) => {
+                    if snaps.is_empty() {
+                        println!("No sandbox snapshots found.");
+                    } else {
+                        for s in snaps {
+                            println!("{}  {}  (created={})", s.name, s.tag, s.created_at_epoch);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error listing snapshots: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            SnapshotAction::Restore { name } => {
+                match lifecycle::sandbox_snapshot_restore(
+                    paths,
+                    cfg,
+                    &name,
+                    &CreateOptions::default(),
+                ) {
+                    Ok(()) => {
+                        println!("Restored snapshot '{name}' (preserved /home/dev).");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("Error restoring snapshot: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
+        SandboxAction::Network { action } => {
+            cfg.sandbox.network = match action {
+                NetAction::Enable => NetworkMode::Bridge,
+                NetAction::Disable => NetworkMode::Disabled,
+            };
+            if let Err(e) = cfg.save(&paths.config_file) {
+                eprintln!("Error saving config: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "Sandbox network set to '{}'. Run 'archboat start' to apply.",
+                cfg.sandbox.network.as_str()
+            );
+            ExitCode::SUCCESS
+        }
+        SandboxAction::Limits {
+            memory,
+            cpus,
+            pids,
+            readonly,
+        } => {
+            let changed =
+                memory.is_some() || cpus.is_some() || pids.is_some() || readonly.is_some();
+            if let Some(m) = memory {
+                cfg.sandbox.memory_limit = m;
+            }
+            if let Some(c) = cpus {
+                cfg.sandbox.cpus = Some(c);
+            }
+            if let Some(p) = pids {
+                cfg.sandbox.pids_limit = p;
+            }
+            if let Some(ro) = readonly {
+                cfg.sandbox.read_only_rootfs = ro;
+            }
+            if changed {
+                if let Err(e) = security::validate_sandbox_config(&cfg.sandbox) {
+                    eprintln!("Error: {e}");
+                    return ExitCode::FAILURE;
+                }
+                if let Err(e) = cfg.save(&paths.config_file) {
+                    eprintln!("Error saving config: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            println!(
+                "Sandbox limits: memory={}, cpus={}, pids_limit={}, read_only_rootfs={}",
+                cfg.sandbox.memory_limit,
+                cfg.sandbox
+                    .cpus
+                    .map(|c| format!("{c}"))
+                    .unwrap_or_else(|| "unlimited".to_string()),
+                cfg.sandbox.pids_limit,
+                cfg.sandbox.read_only_rootfs
+            );
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn handle_desktop_action(paths: &Paths, cfg: &mut Config, action: DesktopAction) -> ExitCode {
+    match action {
+        DesktopAction::Install => match desktop_session::install_desktop(paths, cfg) {
+            Ok(()) => {
+                println!(
+                    "Installed XFCE4 + TigerVNC desktop environment (resolution={}).",
+                    cfg.desktop.resolution
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error installing desktop: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        DesktopAction::Start => match desktop_session::start_desktop(paths, cfg) {
+            Ok(()) => {
+                println!(
+                    "Desktop session started ({}, resolution={}).",
+                    desktop_session::DESKTOP_DISPLAY,
+                    cfg.desktop.resolution
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error starting desktop: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        DesktopAction::Stop => match desktop_session::stop_desktop(cfg) {
+            Ok(()) => {
+                println!("Desktop session stopped.");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error stopping desktop: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        DesktopAction::Restart => match desktop_session::restart_desktop(paths, cfg) {
+            Ok(()) => {
+                println!(
+                    "Desktop session restarted ({}, resolution={}).",
+                    desktop_session::DESKTOP_DISPLAY,
+                    cfg.desktop.resolution
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error restarting desktop: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        DesktopAction::Status => match desktop_session::desktop_status(paths, cfg) {
+            Ok(st) => {
+                print!("{}", format_desktop_status(&st));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error querying desktop status: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        DesktopAction::Uninstall => match desktop_session::uninstall_desktop(paths, cfg) {
+            Ok(()) => {
+                println!("Uninstalled desktop mode.");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error uninstalling desktop: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        DesktopAction::Resolution { res } => match res {
+            Some(r) => match desktop_session::set_desktop_resolution(paths, cfg, &r) {
+                Ok(()) => {
+                    println!("Desktop resolution set to '{}'.", cfg.desktop.resolution);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error setting desktop resolution: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            None => {
+                println!("{}", cfg.desktop.resolution);
+                ExitCode::SUCCESS
+            }
+        },
+        DesktopAction::Open => {
+            let gui_bin = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("archboat-gui")))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("archboat-gui"));
+            match std::process::Command::new(&gui_bin)
+                .arg("--desktop")
+                .spawn()
+            {
+                Ok(_) => {
+                    println!("Launched {} --desktop.", gui_bin.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error launching '{}': {e}", gui_bin.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
@@ -1096,5 +1515,114 @@ mod tests {
             }
             other => panic!("unexpected command {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_cli_parses_sandbox_subcommands() {
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "sandbox", "enable"])
+                .unwrap()
+                .command,
+            Commands::Sandbox {
+                action: SandboxAction::Enable
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "sandbox", "snapshot", "create", "clean-1"])
+                .unwrap()
+                .command,
+            Commands::Sandbox {
+                action: SandboxAction::Snapshot {
+                    action: SnapshotAction::Create { .. }
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "sandbox", "network", "disable"])
+                .unwrap()
+                .command,
+            Commands::Sandbox {
+                action: SandboxAction::Network {
+                    action: NetAction::Disable
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn test_cli_parses_desktop_subcommands() {
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "desktop", "install"])
+                .unwrap()
+                .command,
+            Commands::Desktop {
+                action: DesktopAction::Install
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "desktop", "start"])
+                .unwrap()
+                .command,
+            Commands::Desktop {
+                action: DesktopAction::Start
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "desktop", "stop"])
+                .unwrap()
+                .command,
+            Commands::Desktop {
+                action: DesktopAction::Stop
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "desktop", "restart"])
+                .unwrap()
+                .command,
+            Commands::Desktop {
+                action: DesktopAction::Restart
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "desktop", "status"])
+                .unwrap()
+                .command,
+            Commands::Desktop {
+                action: DesktopAction::Status
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "desktop", "uninstall"])
+                .unwrap()
+                .command,
+            Commands::Desktop {
+                action: DesktopAction::Uninstall
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "desktop", "resolution"])
+                .unwrap()
+                .command,
+            Commands::Desktop {
+                action: DesktopAction::Resolution { res: None }
+            }
+        ));
+        match Cli::try_parse_from(["archboat", "desktop", "resolution", "1920x1080"])
+            .unwrap()
+            .command
+        {
+            Commands::Desktop {
+                action: DesktopAction::Resolution { res: Some(r) },
+            } => assert_eq!(r, "1920x1080"),
+            other => panic!("unexpected command {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["archboat", "desktop", "open"])
+                .unwrap()
+                .command,
+            Commands::Desktop {
+                action: DesktopAction::Open
+            }
+        ));
     }
 }

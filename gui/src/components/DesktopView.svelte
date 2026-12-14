@@ -1,0 +1,601 @@
+<script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import RFB, { type RFBChannel } from '@novnc/novnc';
+  import { api, type DesktopStatus } from '../lib/api';
+
+  interface Props {
+    onFullscreenChange?: (fullscreen: boolean) => void;
+  }
+  let { onFullscreenChange }: Props = $props();
+
+  const RESOLUTIONS = ['auto', '1280x800', '1366x768', '1600x900', '1920x1080'] as const;
+
+  class TauriChannelTransport implements RFBChannel {
+    binaryType: BinaryType = 'arraybuffer';
+    protocol = '';
+    readyState: number = WebSocket.CONNECTING;
+    onopen: ((ev: Event) => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    onerror: ((ev: Event) => void) | null = null;
+
+    private sendQueue: Promise<void> = Promise.resolve();
+
+    open() {
+      if (this.readyState === WebSocket.CONNECTING) {
+        this.readyState = WebSocket.OPEN;
+        this.onopen?.(new Event('open'));
+      }
+    }
+
+    pushBytes(bytes: Uint8Array) {
+      if (this.readyState === WebSocket.CLOSED || this.readyState === WebSocket.CLOSING) return;
+      if (this.readyState === WebSocket.CONNECTING) {
+        this.open();
+      }
+      const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      this.onmessage?.(new MessageEvent('message', { data: copy }));
+    }
+
+    send(data: ArrayBuffer | ArrayBufferView | number[]) {
+      if (this.readyState !== WebSocket.OPEN) return;
+      let bytes: number[];
+      if (data instanceof Uint8Array) {
+        bytes = Array.from(data);
+      } else if (ArrayBuffer.isView(data)) {
+        bytes = Array.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      } else if (data instanceof ArrayBuffer) {
+        bytes = Array.from(new Uint8Array(data));
+      } else {
+        bytes = Array.from(data);
+      }
+      this.sendQueue = this.sendQueue
+        .then(() => api.desktopSend(bytes))
+        .catch((err) => {
+          if (this.readyState === WebSocket.OPEN) {
+            this.onerror?.(new Event('error'));
+            this.fail(String(err));
+          }
+        });
+    }
+
+    fail(reason = 'Desktop bridge error') {
+      if (this.readyState === WebSocket.CLOSED) return;
+      this.readyState = WebSocket.CLOSED;
+      this.onclose?.(new CloseEvent('close', { wasClean: false, reason }));
+    }
+
+    close() {
+      if (this.readyState === WebSocket.CLOSED) return;
+      this.readyState = WebSocket.CLOSED;
+      void api.desktopDisconnect().catch(() => {});
+      this.onclose?.(new CloseEvent('close', { wasClean: true }));
+    }
+  }
+
+  let status = $state<DesktopStatus | null>(null);
+  let selectedResolution = $state<string>('auto');
+  let usePrime = $state(false);
+  let busy = $state(false);
+  let connecting = $state(false);
+  let connected = $state(false);
+  let desktopTitle = $state('');
+  let isFullscreen = $state(false);
+  let inputCaptured = $state(false);
+  let showDetails = $state(false);
+  let error = $state('');
+  let message = $state('');
+
+  let clipboardSendText = $state('');
+  let clipboardReceivedText = $state('');
+
+  let screenEl: HTMLDivElement | null = null;
+  let viewportWrapEl: HTMLDivElement | null = null;
+  let toolbarEl: HTMLDivElement | null = null;
+  let rfb: RFB | null = null;
+  let transport: TauriChannelTransport | null = null;
+  let resizeObserver: ResizeObserver | null = null;
+  let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function refreshStatus() {
+    try {
+      const s = await api.desktopStatus();
+      status = s;
+      return s;
+    } catch (e) {
+      error = String(e);
+      return null;
+    }
+  }
+
+  function cleanupRfb() {
+    if (rfb) {
+      try {
+        rfb.disconnect();
+      } catch {
+        // ignore disconnect errors during teardown
+      }
+      rfb = null;
+    }
+    if (transport) {
+      transport.close();
+      transport = null;
+    }
+    if (screenEl) {
+      screenEl.replaceChildren();
+    }
+    connected = false;
+    connecting = false;
+    inputCaptured = false;
+    desktopTitle = '';
+  }
+
+  function applyResizePolicy() {
+    if (!rfb) return;
+    rfb.scaleViewport = true;
+    rfb.resizeSession = selectedResolution === 'auto';
+  }
+
+  function releaseInput() {
+    if (rfb) {
+      try {
+        rfb.blur();
+      } catch {
+        // ignore
+      }
+    }
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    toolbarEl?.focus();
+    inputCaptured = false;
+  }
+
+  async function connectDisplay() {
+    if (!screenEl) return;
+    cleanupRfb();
+    error = '';
+    message = '';
+    connecting = true;
+
+    try {
+      const s = await refreshStatus();
+      if (!s) {
+        connecting = false;
+        return;
+      }
+      if (!s.installed) {
+        error = 'Desktop environment is not installed. Click Install Desktop first.';
+        connecting = false;
+        showDetails = true;
+        return;
+      }
+      if (!s.running) {
+        await api.desktopStart();
+        await refreshStatus();
+      }
+
+      const chan = new TauriChannelTransport();
+      transport = chan;
+
+      const client = new RFB(screenEl, chan, { shared: true });
+      client.scaleViewport = true;
+      client.resizeSession = selectedResolution === 'auto';
+      client.focusOnClick = true;
+      client.background = '#0a0e12';
+
+      client.addEventListener('connect', () => {
+        connecting = false;
+        connected = true;
+        error = '';
+        showDetails = false;
+        applyResizePolicy();
+      });
+
+      client.addEventListener('disconnect', (ev: Event) => {
+        const detail = (ev as CustomEvent<{ clean?: boolean }>).detail;
+        connected = false;
+        connecting = false;
+        inputCaptured = false;
+        if (detail && detail.clean === false && !error) {
+          error = 'Desktop connection closed unexpectedly.';
+        }
+      });
+
+      client.addEventListener('desktopname', (ev: Event) => {
+        const detail = (ev as CustomEvent<{ name?: string }>).detail;
+        desktopTitle = detail?.name ?? '';
+      });
+
+      client.addEventListener('clipboard', (ev: Event) => {
+        const detail = (ev as CustomEvent<{ text?: string }>).detail;
+        if (typeof detail?.text === 'string') {
+          clipboardReceivedText = detail.text;
+        }
+      });
+
+      rfb = client;
+      await api.desktopConnect((bytes) => chan.pushBytes(bytes));
+      chan.open();
+    } catch (e) {
+      error = String(e);
+      cleanupRfb();
+    }
+  }
+
+  async function disconnectDisplay() {
+    cleanupRfb();
+    await api.desktopDisconnect().catch(() => {});
+  }
+
+  async function reconnectDisplay() {
+    await disconnectDisplay();
+    await connectDisplay();
+  }
+
+  async function runDesktopAction(
+    label: string,
+    fn: () => Promise<void>,
+    disconnectFirst = false,
+  ) {
+    busy = true;
+    error = '';
+    message = '';
+    try {
+      if (disconnectFirst) {
+        await disconnectDisplay();
+      }
+      await fn();
+      message = `${label} completed.`;
+      await refreshStatus();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function onResolutionChange() {
+    applyResizePolicy();
+    if (!selectedResolution || selectedResolution === 'auto') {
+      scheduleViewportSync();
+      return;
+    }
+    await runDesktopAction(`Resolution set to ${selectedResolution}`, () =>
+      api.desktopSetResolution(selectedResolution),
+    );
+  }
+
+  function scheduleViewportSync() {
+    if (!connected || !viewportWrapEl || selectedResolution !== 'auto') return;
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (!rfb || !connected || !viewportWrapEl || selectedResolution !== 'auto') return;
+      rfb.scaleViewport = true;
+      rfb.resizeSession = true;
+      // Trigger window resize event for noVNC's internal SetDesktopSize observer
+      window.dispatchEvent(new Event('resize'));
+    }, 220);
+  }
+
+  async function togglePrime() {
+    const next = !usePrime;
+    usePrime = next;
+    await runDesktopAction(`NVIDIA PRIME ${next ? 'enabled' : 'disabled'}`, () =>
+      api.desktopSetPrime(next),
+    );
+  }
+
+  function sendClipboard() {
+    if (!rfb || !connected || !clipboardSendText) return;
+    rfb.clipboardPasteFrom(clipboardSendText);
+    message = 'Sent clipboard text to desktop.';
+  }
+
+  async function copyReceivedClipboard() {
+    if (!clipboardReceivedText) return;
+    try {
+      await navigator.clipboard.writeText(clipboardReceivedText);
+      message = 'Copied desktop clipboard to host.';
+    } catch (e) {
+      error = `Clipboard write failed: ${String(e)}`;
+    }
+  }
+
+  async function setNativeFullscreen(next: boolean) {
+    try {
+      const actual = await api.desktopSetFullscreen(next);
+      isFullscreen = actual;
+      onFullscreenChange?.(actual);
+      scheduleViewportSync();
+    } catch (e) {
+      error = `Fullscreen failed: ${String(e)}`;
+    }
+  }
+
+  function toggleFullscreen() {
+    void setNativeFullscreen(!isFullscreen);
+  }
+
+  function handleWindowKeydown(ev: KeyboardEvent) {
+    if (ev.key === 'F11') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggleFullscreen();
+      return;
+    }
+    if (ev.ctrlKey && ev.shiftKey && ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      releaseInput();
+    }
+  }
+
+  onMount(async () => {
+    window.addEventListener('keydown', handleWindowKeydown, { capture: true });
+    isFullscreen = await api.desktopIsFullscreen().catch(() => false);
+    onFullscreenChange?.(isFullscreen);
+
+    if (viewportWrapEl) {
+      resizeObserver = new ResizeObserver(() => scheduleViewportSync());
+      resizeObserver.observe(viewportWrapEl);
+    }
+
+    const s = await refreshStatus();
+    if (s && !s.installed) {
+      showDetails = true;
+    } else if (s?.installed && s?.running && s?.socket_ready) {
+      void connectDisplay();
+    } else {
+      showDetails = true;
+    }
+  });
+
+  onDestroy(() => {
+    window.removeEventListener('keydown', handleWindowKeydown, { capture: true });
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeObserver?.disconnect();
+    if (isFullscreen) {
+      void api.desktopSetFullscreen(false).catch(() => {});
+      onFullscreenChange?.(false);
+    }
+    cleanupRfb();
+    void api.desktopDisconnect().catch(() => {});
+  });
+</script>
+
+<div class="desktop-root" class:fullscreen-mode={isFullscreen}>
+  <div bind:this={toolbarEl} class="desktop-toolbar" tabindex="-1">
+    <div class="row" style="gap: 8px;">
+      {#if connected}
+        <span class="badge pass">Connected</span>
+      {:else if status?.running}
+        <span class="badge warn">Running</span>
+      {:else if status?.installed}
+        <span class="badge">Stopped</span>
+      {:else}
+        <span class="badge fail">Not Installed</span>
+      {/if}
+
+      <span class="muted" style="font-size: 12px;">
+        {desktopTitle || status?.backend || 'XFCE4'}
+        {#if status?.gpu_renderer}
+          | {status.gpu_renderer}
+        {/if}
+      </span>
+    </div>
+
+    <div class="row" style="gap: 6px;">
+      <select bind:value={selectedResolution} onchange={onResolutionChange} disabled={busy}>
+        {#each RESOLUTIONS as res}
+          <option value={res}>{res === 'auto' ? 'Auto (Fit)' : res}</option>
+        {/each}
+      </select>
+
+      {#if connected}
+        <button
+          onclick={releaseInput}
+          title="Release keyboard/mouse capture (Ctrl+Shift+Esc)"
+        >
+          Release Input
+        </button>
+        <button onclick={reconnectDisplay} disabled={busy}>Reconnect</button>
+        <button class="danger" onclick={disconnectDisplay} disabled={busy}>Disconnect</button>
+      {:else}
+        <button
+          class="primary"
+          onclick={connectDisplay}
+          disabled={busy || connecting || !status?.installed}
+        >
+          {connecting ? 'Connecting...' : 'Open / Connect'}
+        </button>
+      {/if}
+
+      <button
+        class:primary={isFullscreen}
+        onclick={toggleFullscreen}
+        title="Toggle native fullscreen (F11)"
+      >
+        {isFullscreen ? 'Exit Fullscreen (F11)' : 'Fullscreen (F11)'}
+      </button>
+
+      {#if !isFullscreen}
+        <button onclick={() => (showDetails = !showDetails)}>
+          {showDetails ? 'Hide Controls' : 'Controls'}
+        </button>
+      {/if}
+    </div>
+  </div>
+
+  {#if error}
+    <div class="error-banner" style="margin: 6px 0;">{error}</div>
+  {/if}
+  {#if message}
+    <div class="card" style="border-color: var(--accent); padding: 6px 10px; margin: 6px 0;">
+      {message}
+    </div>
+  {/if}
+
+  {#if showDetails && !isFullscreen}
+    <div class="card" style="padding: 10px 12px; margin: 6px 0;">
+      <div class="between" style="flex-wrap: wrap; gap: 10px;">
+        <div class="row" style="gap: 8px;">
+          {#if !status?.installed}
+            <button
+              class="primary"
+              disabled={busy}
+              onclick={() => runDesktopAction('Install Desktop', () => api.desktopInstall())}
+            >
+              Install Desktop (XFCE4)
+            </button>
+          {:else}
+            <button
+              class="primary"
+              disabled={busy || status.running}
+              onclick={() => runDesktopAction('Start Desktop', () => api.desktopStart())}
+            >
+              Start
+            </button>
+            <button
+              disabled={busy || !status.running}
+              onclick={() => runDesktopAction('Stop Desktop', () => api.desktopStop(), true)}
+            >
+              Stop
+            </button>
+            <button
+              disabled={busy || !status.running}
+              onclick={() => runDesktopAction('Restart Desktop', () => api.desktopRestart(), true)}
+            >
+              Restart
+            </button>
+            <button onclick={togglePrime} disabled={busy}>
+              PRIME: {usePrime ? 'On' : 'Off'}
+            </button>
+            <button
+              class="danger"
+              disabled={busy}
+              onclick={() => runDesktopAction('Uninstall Desktop', () => api.desktopUninstall(), true)}
+            >
+              Uninstall
+            </button>
+          {/if}
+          <span class="badge {status?.audio_ready ? 'pass' : 'warn'}">
+            {status?.audio_ready ? 'PipeWire Audio' : 'Audio Off'}
+          </span>
+        </div>
+
+        <div class="row" style="gap: 6px; flex: 1; min-width: 240px;">
+          <input
+            type="text"
+            placeholder="Send text to desktop clipboard..."
+            bind:value={clipboardSendText}
+            style="flex: 1;"
+            disabled={!connected}
+          />
+          <button onclick={sendClipboard} disabled={!connected || !clipboardSendText}>
+            Send
+          </button>
+          {#if clipboardReceivedText}
+            <button onclick={copyReceivedClipboard} title={clipboardReceivedText}>
+              Copy Remote
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    bind:this={viewportWrapEl}
+    class="desktop-viewport"
+    class:captured={inputCaptured}
+    onmousedown={() => {
+      if (connected) inputCaptured = true;
+    }}
+  >
+    {#if !connected && !connecting}
+      <div class="desktop-placeholder">
+        <p class="muted" style="margin: 0 0 10px;">
+          {status?.installed
+            ? 'Click "Open / Connect" to start and view the XFCE4 desktop.'
+            : 'Install the XFCE4 desktop environment inside the container first.'}
+        </p>
+        {#if status?.installed}
+          <button class="primary" onclick={connectDisplay} disabled={busy}>
+            Open / Connect
+          </button>
+        {/if}
+      </div>
+    {/if}
+    <div bind:this={screenEl} class="desktop-screen" class:hidden={!connected && !connecting}></div>
+  </div>
+</div>
+
+<style>
+  .desktop-root {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .desktop-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 6px 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin-bottom: 6px;
+    flex-shrink: 0;
+    outline: none;
+  }
+
+  .desktop-root.fullscreen-mode .desktop-toolbar {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    border-top: none;
+    margin-bottom: 0;
+  }
+
+  .desktop-viewport {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    overflow: hidden;
+    background: #0a0e12;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .desktop-root.fullscreen-mode .desktop-viewport {
+    border: none;
+    border-radius: 0;
+  }
+
+  .desktop-screen {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .desktop-screen.hidden {
+    display: none;
+  }
+
+  .desktop-placeholder {
+    text-align: center;
+    padding: 24px;
+  }
+</style>

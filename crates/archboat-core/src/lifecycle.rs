@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::autostart::{is_autostart_enabled, wait_for_session_sockets};
 use crate::config::{validate_shared_folder, Config, Paths, ValidatedFolder};
 use crate::docker::{
-    assert_managed_labels, build_exec_args, build_run_args, check_free_disk_gate,
+    assert_managed_labels, build_exec_args, build_run_args_with_security, check_free_disk_gate,
     compute_config_hash, current_uid_gid, detect_gpu_mode, docker_root_dir,
     ensure_no_unlabeled_collisions, host_uname_node, inspect_container, inspect_image,
     inspect_volume_labels, list_managed_snapshots, remove_managed_container, remove_managed_image,
@@ -17,8 +17,10 @@ use crate::docker::{
     ContainerInspectInfo, DockerCli, ExecSpec, GpuMode, ResourceKind, RunSpec, SnapshotImage,
     EST_COMMIT_BYTES, EST_IMAGE_BUILD_BYTES, LABEL_COMMIT_COUNT, LABEL_CONFIG_HASH,
     LABEL_CREATED_AT, LABEL_GPU_MODE, LABEL_INSTANCE, LABEL_MANAGED, LABEL_ROLE,
+    LABEL_SNAPSHOT_NAME,
 };
 use crate::logs::{append_log, send_desktop_notification};
+use crate::security::{probe_host_security_support, validate_snapshot_name};
 use crate::session::{detect_host_session, is_live_unix_socket, HostSession};
 use crate::{ArchBoatError, Result};
 
@@ -498,6 +500,7 @@ struct DockerReconcileBackend<'a> {
     config_hash: &'a str,
     wayland_symlink: Option<&'a Path>,
     xauth_dir: &'a Path,
+    desktop_dir: Option<&'a Path>,
     session: &'a HostSession,
     validated_folders: &'a [ValidatedFolder],
     require_test_role: bool,
@@ -587,7 +590,7 @@ impl<'a> ReconcileBackend for DockerReconcileBackend<'a> {
             .commit_count_from_tag(snap_tag)
             .unwrap_or(1);
         let hostname = host_uname_node();
-        let args = build_run_args(
+        let args = build_run_args_with_security(
             &RunSpec {
                 config: self.cfg,
                 image_ref: snap_tag,
@@ -598,11 +601,13 @@ impl<'a> ReconcileBackend for DockerReconcileBackend<'a> {
                 config_hash: self.config_hash,
                 wayland_symlink: self.wayland_symlink,
                 xauth_dir: self.xauth_dir,
+                desktop_dir: self.desktop_dir,
                 session: self.session,
                 validated_folders: self.validated_folders,
                 extra_env: &[],
             },
             &hostname,
+            probe_host_security_support(),
         )?;
         DockerCli::run_capture(&args)?;
 
@@ -758,7 +763,11 @@ pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
         .collect();
     let hostname = host_uname_node();
 
-    let run_args = build_run_args(
+    if cfg.desktop.enabled {
+        crate::desktop_session::ensure_desktop_dir(&paths.desktop_dir)?;
+    }
+
+    let run_args = build_run_args_with_security(
         &RunSpec {
             config: cfg,
             image_ref: &cfg.image_name,
@@ -769,28 +778,41 @@ pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
             config_hash: &cfg_hash,
             wayland_symlink: wl_mount,
             xauth_dir: &paths.xauth_dir,
+            desktop_dir: Some(&paths.desktop_dir),
             session: &session,
             validated_folders: &validated_folders,
             extra_env: &extra_refs,
         },
         &hostname,
+        probe_host_security_support(),
     )?;
     DockerCli::run_capture(&run_args)?;
 
     save_runtime_mount_state(paths, &cfg.container_name, &capture_runtime_mount_state(&session))?;
     if !opts.minimal_test_image {
-        let manifest = crate::config::PackagesManifest::load_or_default(&paths.packages_file)?;
-        if !manifest.pacman.is_empty() {
-            let report = crate::packages::restore_pacman(paths, cfg)?;
-            if !report.pending_aur.is_empty() {
-                let _ = append_log(
-                    &paths.logs_dir,
-                    "INFO",
-                    &format!(
-                        "Pending AUR packages awaiting PKGBUILD review via 'archboat pkg restore': {}",
-                        report.pending_aur.join(", ")
-                    ),
-                );
+        if cfg.mode == crate::security::OperatingMode::Hardened {
+            let _ = append_log(
+                &paths.logs_dir,
+                "INFO",
+                "Skipping package auto-restore in Hardened Mode",
+            );
+        } else {
+            let manifest = crate::config::PackagesManifest::load_or_default(&paths.packages_file)?;
+            if !manifest.pacman.is_empty() {
+                let report = crate::packages::restore_pacman(paths, cfg)?;
+                if !report.pending_aur.is_empty() {
+                    let _ = append_log(
+                        &paths.logs_dir,
+                        "INFO",
+                        &format!(
+                            "Pending AUR packages awaiting PKGBUILD review via 'archboat pkg restore': {}",
+                            report.pending_aur.join(", ")
+                        ),
+                    );
+                }
+            }
+            if cfg.desktop.enabled {
+                crate::desktop_session::restore_desktop_packages(paths, cfg)?;
             }
         }
     }
@@ -938,6 +960,10 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
         let snap_tag = format!("{}-snapshot:{}-{}", cfg.container_name, ts, next_commits);
         let prev_name = format!("{}-prev-{}", cfg.container_name, ts);
 
+        if cfg.desktop.enabled {
+            crate::desktop_session::ensure_desktop_dir(&paths.desktop_dir)?;
+        }
+
         let mut backend = DockerReconcileBackend {
             cfg,
             runtime_role,
@@ -945,6 +971,7 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
             config_hash: &desired_hash,
             wayland_symlink: wl_mount,
             xauth_dir: &paths.xauth_dir,
+            desktop_dir: Some(&paths.desktop_dir),
             session: &session,
             validated_folders: &validated_folders,
             require_test_role: opts.is_test,
@@ -1020,6 +1047,11 @@ fn exec_internal(
 ) -> Result<i32> {
     let session = start(paths, cfg, opts)?;
     let has_xauth_file = refresh_xauth(&session, &paths.xauth_dir)?;
+    let exec_user = if cfg.mode == crate::security::OperatingMode::Hardened {
+        Some(current_uid_gid())
+    } else {
+        None
+    };
     let args = build_exec_args(&ExecSpec {
         container_name: &cfg.container_name,
         interactive_tty,
@@ -1027,6 +1059,7 @@ fn exec_internal(
         prime,
         session: &session,
         has_xauth_file,
+        exec_user,
         command: cmd,
     })?;
     DockerCli::run_inherit(&args)
@@ -1258,6 +1291,227 @@ pub fn destroy(
     Ok(())
 }
 
+/// Named user snapshot for disposable environment recovery (`archboat sandbox snapshot`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxSnapshotInfo {
+    pub name: String,
+    pub id: String,
+    pub tag: String,
+    pub created_at_epoch: i64,
+}
+
+fn sandbox_snapshot_role(is_test: bool) -> &'static str {
+    if is_test {
+        "test-sandbox-snapshot"
+    } else {
+        "sandbox-snapshot"
+    }
+}
+
+fn sandbox_snapshot_tag(container_name: &str, snap_name: &str) -> String {
+    if container_name == "archboat" {
+        format!("archboat-sandbox:{snap_name}")
+    } else {
+        format!("archboat-sandbox-{container_name}:{snap_name}")
+    }
+}
+
+/// Create a named snapshot of the current container rootfs (`archboat sandbox snapshot create <name>`).
+pub fn sandbox_snapshot_create(
+    paths: &Paths,
+    cfg: &Config,
+    name: &str,
+    is_test: bool,
+) -> Result<SandboxSnapshotInfo> {
+    validate_snapshot_name(name)?;
+    check_free_disk_gate(&docker_root_dir(), EST_COMMIT_BYTES)?;
+    let info = inspect_container(&cfg.container_name)?.ok_or_else(|| {
+        ArchBoatError::Environment(format!("Container '{}' does not exist", cfg.container_name))
+    })?;
+    assert_managed_labels(
+        ResourceKind::Container,
+        &cfg.container_name,
+        &info.labels,
+        Some(&cfg.container_name),
+        is_test,
+    )?;
+
+    let role = sandbox_snapshot_role(is_test);
+    let tag = sandbox_snapshot_tag(&cfg.container_name, name);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let commit_args = vec![
+        "commit".to_string(),
+        "--change".to_string(),
+        format!("LABEL {LABEL_MANAGED}=true"),
+        "--change".to_string(),
+        format!("LABEL {LABEL_ROLE}={role}"),
+        "--change".to_string(),
+        format!("LABEL {LABEL_INSTANCE}={}", cfg.container_name),
+        "--change".to_string(),
+        format!("LABEL {LABEL_SNAPSHOT_NAME}={name}"),
+        "--change".to_string(),
+        format!("LABEL {LABEL_CREATED_AT}={ts}"),
+        cfg.container_name.clone(),
+        tag.clone(),
+    ];
+    let id = DockerCli::run_capture(&commit_args)?.trim().to_string();
+    let _ = append_log(
+        &paths.logs_dir,
+        "INFO",
+        &format!("Created sandbox snapshot '{name}' ({tag})"),
+    );
+    Ok(SandboxSnapshotInfo {
+        name: name.to_string(),
+        id,
+        tag,
+        created_at_epoch: ts,
+    })
+}
+
+/// List named sandbox snapshots for the configured container.
+pub fn sandbox_snapshot_list(cfg: &Config, is_test: bool) -> Result<Vec<SandboxSnapshotInfo>> {
+    let role = sandbox_snapshot_role(is_test);
+    let snaps = list_managed_snapshots(&cfg.container_name, role)?;
+    let mut out: Vec<SandboxSnapshotInfo> = snaps
+        .into_iter()
+        .map(|s| {
+            let name = s
+                .labels
+                .get(LABEL_SNAPSHOT_NAME)
+                .cloned()
+                .unwrap_or_else(|| s.id.clone());
+            let tag = s
+                .repo_tags
+                .first()
+                .cloned()
+                .unwrap_or_else(|| s.id.clone());
+            SandboxSnapshotInfo {
+                name,
+                id: s.id,
+                tag,
+                created_at_epoch: s.created_at_epoch,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.created_at_epoch.cmp(&a.created_at_epoch));
+    Ok(out)
+}
+
+/// Restore the container from a named sandbox snapshot while preserving `/home/dev` and rolling
+/// back safely if recreation fails.
+pub fn sandbox_snapshot_restore(
+    paths: &Paths,
+    cfg: &Config,
+    name: &str,
+    opts: &CreateOptions,
+) -> Result<()> {
+    validate_snapshot_name(name)?;
+    let snaps = sandbox_snapshot_list(cfg, opts.is_test)?;
+    let snap = snaps
+        .into_iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| ArchBoatError::Environment(format!("Sandbox snapshot '{name}' not found")))?;
+
+    let mut restore_cfg = cfg.clone();
+    restore_cfg.image_name = snap.tag.clone();
+    let mut restore_opts = opts.clone();
+    restore_opts.rebuild_image = false;
+    restore_opts.minimal_test_image = true; // skip auto-restore of packages over snapshot rootfs
+
+    recreate_with_rollback(paths, &restore_cfg, &restore_opts)?;
+    let _ = append_log(
+        &paths.logs_dir,
+        "INFO",
+        &format!("Restored sandbox snapshot '{name}' (preserved /home/dev)"),
+    );
+    Ok(())
+}
+
+fn recreate_with_rollback(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
+    if let Some(info) = inspect_container(&cfg.container_name)? {
+        assert_managed_labels(
+            ResourceKind::Container,
+            &cfg.container_name,
+            &info.labels,
+            Some(&cfg.container_name),
+            opts.is_test,
+        )?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev_name = format!("{}-prev-{}", cfg.container_name, ts);
+        if info.running {
+            DockerCli::run_capture(&["stop".to_string(), cfg.container_name.clone()])?;
+        }
+        DockerCli::run_capture(&[
+            "rename".to_string(),
+            cfg.container_name.clone(),
+            prev_name.clone(),
+        ])?;
+        if let Err(err) = create(paths, cfg, opts) {
+            let _ = remove_managed_container(
+                &cfg.container_name,
+                Some(&cfg.container_name),
+                opts.is_test,
+            );
+            let _ = DockerCli::run_capture(&[
+                "rename".to_string(),
+                prev_name,
+                cfg.container_name.clone(),
+            ]);
+            return Err(err);
+        }
+        remove_managed_container(&prev_name, Some(&cfg.container_name), opts.is_test)?;
+    } else {
+        create(paths, cfg, opts)?;
+    }
+    Ok(())
+}
+
+/// Reset the disposable container rootfs back to the clean base image, preserving `/home/dev`
+/// unless `purge_home` is explicitly requested and confirmed by exact volume name.
+pub fn sandbox_reset(
+    paths: &Paths,
+    cfg: &Config,
+    purge_home: bool,
+    confirmed_volume_name: Option<&str>,
+    opts: &CreateOptions,
+) -> Result<()> {
+    if purge_home {
+        if confirmed_volume_name != Some(cfg.home_volume.as_str()) {
+            return Err(ArchBoatError::ConfirmationRequired(
+                cfg.home_volume.clone(),
+                format!(
+                    "Resetting with --purge-home will erase '{}'. Confirm by passing exact volume name.",
+                    cfg.home_volume
+                ),
+            ));
+        }
+        if inspect_container(&cfg.container_name)?.is_some() {
+            destroy(paths, cfg, true, confirmed_volume_name, opts.is_test)?;
+        } else {
+            remove_managed_volume(&cfg.home_volume, Some(&cfg.home_volume), opts.is_test)?;
+        }
+        create(paths, cfg, opts)?;
+    } else {
+        recreate_with_rollback(paths, cfg, opts)?;
+    }
+    let _ = append_log(
+        &paths.logs_dir,
+        "INFO",
+        &format!(
+            "Reset container '{}' from '{}' (purge_home={})",
+            cfg.container_name, cfg.image_name, purge_home
+        ),
+    );
+    Ok(())
+}
+
 /// Remove a specific snapshot image (strictly label-checked) — exported for integration tests & cleanup.
 pub fn delete_managed_snapshot(
     image_id: &str,
@@ -1430,6 +1684,7 @@ mod tests {
             image_id: "img".to_string(),
             restart_policy: "no".to_string(),
             labels,
+            security: Default::default(),
         };
         assert!(!needs_reconciliation(&info, "hash_a"));
         assert!(needs_reconciliation(&info, "hash_b"));

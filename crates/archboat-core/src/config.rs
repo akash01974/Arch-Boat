@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::security::{OperatingMode, SandboxConfig};
 use crate::{ArchBoatError, Result};
 
 /// XDG directories and file paths used by ArchBoat.
@@ -13,7 +14,9 @@ pub struct Paths {
     pub data_dir: PathBuf,
     pub config_file: PathBuf,
     pub packages_file: PathBuf,
+    pub desktop_packages_file: PathBuf,
     pub xauth_dir: PathBuf,
+    pub desktop_dir: PathBuf,
     pub icons_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub applications_dir: PathBuf,
@@ -27,7 +30,9 @@ impl Paths {
         Self {
             config_file: config_dir.join("config.toml"),
             packages_file: config_dir.join("packages.toml"),
+            desktop_packages_file: config_dir.join("desktop-packages.toml"),
             xauth_dir: data_dir.join("x"),
+            desktop_dir: data_dir.join("desktop"),
             icons_dir: data_dir.join("icons"),
             logs_dir: data_dir.join("logs"),
             applications_dir: data_root.join("applications"),
@@ -75,6 +80,25 @@ pub struct ValidatedFolder {
     pub sensitive_warning: Option<String>,
 }
 
+/// Full desktop environment (XFCE4 + TigerVNC Xvnc) configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    pub enabled: bool,
+    pub resolution: String,
+    pub use_prime: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            resolution: "1280x800".to_string(),
+            use_prime: false,
+        }
+    }
+}
+
 /// Main ArchBoat configuration (`~/.config/archboat/config.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -92,6 +116,9 @@ pub struct Config {
     pub prime_apps: BTreeMap<String, bool>,
     pub exported_apps: Vec<String>,
     pub unexported_apps: Vec<String>,
+    pub mode: OperatingMode,
+    pub sandbox: SandboxConfig,
+    pub desktop: DesktopConfig,
 }
 
 impl Default for Config {
@@ -110,6 +137,9 @@ impl Default for Config {
             prime_apps: BTreeMap::new(),
             exported_apps: Vec::new(),
             unexported_apps: Vec::new(),
+            mode: OperatingMode::Normal,
+            sandbox: SandboxConfig::default(),
+            desktop: DesktopConfig::default(),
         }
     }
 }
@@ -367,6 +397,9 @@ mod tests {
         assert_eq!(cfg.max_snapshots, 1);
         assert_eq!(cfg.max_commit_layers, 8);
         assert!(cfg.shared_folders.is_empty());
+        assert!(!cfg.desktop.enabled);
+        assert_eq!(cfg.desktop.resolution, "1280x800");
+        assert!(!cfg.desktop.use_prime);
     }
 
     #[test]
@@ -377,6 +410,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.memory_limit = "8g".to_string();
         cfg.autostart = true;
+        cfg.desktop.enabled = true;
+        cfg.desktop.resolution = "1920x1080".to_string();
+        cfg.desktop.use_prime = true;
         cfg.prime_apps.insert("blender".to_string(), true);
         cfg.unexported_apps.push("qv4l2".to_string());
         cfg.shared_folders.push(SharedFolder {

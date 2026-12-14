@@ -6,6 +6,10 @@ use std::process::Command;
 use serde::Serialize;
 
 use crate::config::{Config, Paths};
+use crate::docker::{inspect_container, ContainerInspectInfo};
+use crate::security::{
+    probe_host_security_support, HostSecuritySupport, NetworkMode, OperatingMode,
+};
 use crate::session::{detect_host_session, DriDevice, GpuVendor, HostSession, SessionType};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -22,6 +26,7 @@ pub enum CheckStatus {
     Pass,
     Warn,
     Fail,
+    NotApplicable,
 }
 
 /// Single diagnostic check item.
@@ -580,6 +585,20 @@ pub fn run_checks(paths: &Paths) -> DoctorReport {
     checks.push(graphical_check);
     checks.push(existing_check);
 
+    let container_info = if info_ok {
+        inspect_container(&cfg.container_name).ok().flatten()
+    } else {
+        None
+    };
+    let host_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let sec_support = probe_host_security_support();
+    checks.extend(evaluate_container_security_checks(
+        &cfg,
+        container_info.as_ref(),
+        host_home.as_deref(),
+        sec_support,
+    ));
+
     let has_failures = checks.iter().any(|c| c.status == CheckStatus::Fail);
     let has_warnings = checks.iter().any(|c| c.status == CheckStatus::Warn);
 
@@ -589,6 +608,341 @@ pub fn run_checks(paths: &Paths) -> DoctorReport {
         has_failures,
         has_warnings,
     }
+}
+
+/// Evaluate container security posture (user, privileged, capabilities, no-new-privileges,
+/// seccomp/AppArmor, docker.sock, host home mount, read-only rootfs, resource limits, network,
+/// and mounted host sockets).
+pub fn evaluate_container_security_checks(
+    cfg: &Config,
+    container: Option<&ContainerInspectInfo>,
+    host_home: Option<&Path>,
+    support: HostSecuritySupport,
+) -> Vec<CheckResult> {
+    let Some(info) = container else {
+        return vec![CheckResult {
+            id: "security_posture".to_string(),
+            name: "Container Security Posture".to_string(),
+            status: CheckStatus::NotApplicable,
+            summary: format!(
+                "Container '{}' is not created yet (configured mode: {})",
+                cfg.container_name,
+                cfg.mode.as_str()
+            ),
+            details: Vec::new(),
+            fix: None,
+        }];
+    };
+
+    let sec = &info.security;
+    let hardened = cfg.mode == OperatingMode::Hardened;
+    let mut out = Vec::new();
+
+    // 1. Container user is non-root
+    let user_lower = sec.user.trim().to_ascii_lowercase();
+    let is_root_user = user_lower == "root" || user_lower == "0" || user_lower.starts_with("0:");
+    let user_status = if is_root_user {
+        CheckStatus::Fail
+    } else if !sec.user.trim().is_empty() {
+        CheckStatus::Pass
+    } else if hardened {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    };
+    out.push(CheckResult {
+        id: "sec_user".to_string(),
+        name: "Container User (Non-Root)".to_string(),
+        status: user_status,
+        summary: if sec.user.trim().is_empty() {
+            "Image default user (dev)".to_string()
+        } else {
+            format!("Explicit non-root UID:GID '{}'", sec.user)
+        },
+        details: Vec::new(),
+        fix: None,
+    });
+
+    // 2. Privileged mode disabled
+    out.push(CheckResult {
+        id: "sec_privileged".to_string(),
+        name: "Privileged Mode Disabled".to_string(),
+        status: if sec.privileged {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Pass
+        },
+        summary: if sec.privileged {
+            "Container is running with --privileged!".to_string()
+        } else {
+            "Privileged mode is disabled".to_string()
+        },
+        details: Vec::new(),
+        fix: None,
+    });
+
+    // 3. Linux capabilities restricted
+    let drops_all = sec
+        .cap_drop
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("ALL"));
+    let caps_status = if drops_all {
+        CheckStatus::Pass
+    } else if hardened {
+        CheckStatus::Fail
+    } else {
+        CheckStatus::Warn
+    };
+    out.push(CheckResult {
+        id: "sec_caps".to_string(),
+        name: "Linux Capabilities".to_string(),
+        status: caps_status,
+        summary: if drops_all {
+            if sec.cap_add.is_empty() {
+                "All Linux capabilities dropped (--cap-drop ALL)".to_string()
+            } else {
+                format!("Dropped ALL; added: {}", sec.cap_add.join(", "))
+            }
+        } else {
+            "Default Docker capabilities active (enable Hardened Mode to drop ALL)".to_string()
+        },
+        details: Vec::new(),
+        fix: if !drops_all {
+            Some("archboat sandbox enable".to_string())
+        } else {
+            None
+        },
+    });
+
+    // 4. no-new-privileges
+    let has_nnp = sec
+        .security_opt
+        .iter()
+        .any(|o| o.to_ascii_lowercase().contains("no-new-privileges"));
+    out.push(CheckResult {
+        id: "sec_nnp".to_string(),
+        name: "No-New-Privileges".to_string(),
+        status: if has_nnp {
+            CheckStatus::Pass
+        } else if hardened {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Warn
+        },
+        summary: if has_nnp {
+            "no-new-privileges enabled".to_string()
+        } else {
+            "no-new-privileges not set".to_string()
+        },
+        details: Vec::new(),
+        fix: None,
+    });
+
+    // 5. Seccomp & AppArmor
+    let has_unconfined_seccomp = sec
+        .security_opt
+        .iter()
+        .any(|o| o.to_ascii_lowercase().contains("seccomp=unconfined"));
+    let aa_detail = if support.apparmor_available {
+        let has_aa = sec
+            .security_opt
+            .iter()
+            .any(|o| o.to_ascii_lowercase().contains("apparmor="));
+        format!("AppArmor: {}", if has_aa { "enabled" } else { "available, not set" })
+    } else {
+        "AppArmor: Not Applicable (not active on host kernel)".to_string()
+    };
+    out.push(CheckResult {
+        id: "sec_mac".to_string(),
+        name: "Seccomp & AppArmor".to_string(),
+        status: if has_unconfined_seccomp || !support.seccomp_builtin {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Pass
+        },
+        summary: if has_unconfined_seccomp {
+            "Seccomp is unconfined".to_string()
+        } else {
+            "Docker seccomp profile active".to_string()
+        },
+        details: vec![aa_detail],
+        fix: None,
+    });
+
+    // 6. No Docker socket mounted
+    let has_docker_sock = sec.mounts.iter().any(|m| {
+        m.source.contains("docker.sock") || m.destination.contains("docker.sock")
+    });
+    out.push(CheckResult {
+        id: "sec_docker_sock".to_string(),
+        name: "Docker Socket Isolation".to_string(),
+        status: if has_docker_sock {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Pass
+        },
+        summary: if has_docker_sock {
+            "Docker socket is mounted inside container!".to_string()
+        } else {
+            "Docker socket is not mounted".to_string()
+        },
+        details: Vec::new(),
+        fix: None,
+    });
+
+    // 7. Host home directory not mounted
+    let host_home_mounts: Vec<String> = if let Some(home) = host_home {
+        sec.mounts
+            .iter()
+            .filter(|m| {
+                m.mount_type == "bind"
+                    && Path::new(&m.source).starts_with(home)
+                    && m.destination != "/tmp/runtime/wayland-0"
+                    && m.destination != "/tmp/xauth"
+                    && m.destination != "/tmp/runtime/pulse-dir"
+            })
+            .map(|m| format!("{} -> {}", m.source, m.destination))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    out.push(CheckResult {
+        id: "sec_host_home".to_string(),
+        name: "Host Home Directory Isolation".to_string(),
+        status: if host_home_mounts.is_empty() {
+            CheckStatus::Pass
+        } else if hardened {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Warn
+        },
+        summary: if host_home_mounts.is_empty() {
+            "Host home directory is not mounted".to_string()
+        } else {
+            format!("{} shared host path(s) mounted", host_home_mounts.len())
+        },
+        details: host_home_mounts,
+        fix: None,
+    });
+
+    // 8. Read-only rootfs
+    let ro_status = if !hardened || !cfg.sandbox.read_only_rootfs {
+        CheckStatus::NotApplicable
+    } else if sec.readonly_rootfs {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Fail
+    };
+    out.push(CheckResult {
+        id: "sec_ro_rootfs".to_string(),
+        name: "Read-Only Root Filesystem".to_string(),
+        status: ro_status,
+        summary: match ro_status {
+            CheckStatus::Pass => "Root filesystem is mounted read-only".to_string(),
+            CheckStatus::Fail => "Configured read-only rootfs is NOT active on container".to_string(),
+            CheckStatus::NotApplicable => "Not enabled in current configuration".to_string(),
+            CheckStatus::Warn => String::new(),
+        },
+        details: Vec::new(),
+        fix: None,
+    });
+
+    // 9. Resource limits
+    let has_mem = sec.memory > 0;
+    let has_pids = sec.pids_limit.is_some_and(|p| p > 0);
+    let has_cpu = sec.nano_cpus > 0;
+    let limits_status = if hardened {
+        if has_mem && has_pids {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        }
+    } else if has_mem {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Warn
+    };
+    out.push(CheckResult {
+        id: "sec_limits".to_string(),
+        name: "Resource Limits".to_string(),
+        status: limits_status,
+        summary: format!(
+            "Memory: {} MiB | CPUs: {} | PIDs limit: {}",
+            sec.memory / (1024 * 1024),
+            if has_cpu {
+                format!("{:.2}", sec.nano_cpus as f64 / 1e9)
+            } else {
+                "unlimited".to_string()
+            },
+            sec.pids_limit
+                .filter(|&p| p > 0)
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "unlimited".to_string())
+        ),
+        details: vec![if support.storage_opt_supported {
+            format!(
+                "Storage limit: {}",
+                cfg.sandbox.storage_limit.as_deref().unwrap_or("unset")
+            )
+        } else {
+            "Container storage limit: Not Applicable on current Docker storage driver".to_string()
+        }],
+        fix: None,
+    });
+
+    // 10. Network restrictions
+    let expected_net = if hardened {
+        cfg.sandbox.network
+    } else {
+        NetworkMode::Bridge
+    };
+    let actual_none = sec.network_mode == "none";
+    let net_matches = match expected_net {
+        NetworkMode::Disabled => actual_none,
+        NetworkMode::Bridge => !actual_none,
+    };
+    out.push(CheckResult {
+        id: "sec_network".to_string(),
+        name: "Network Isolation".to_string(),
+        status: if net_matches {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        summary: format!(
+            "Network mode '{}' (expected '{}')",
+            sec.network_mode,
+            expected_net.as_str()
+        ),
+        details: Vec::new(),
+        fix: None,
+    });
+
+    // 11. Mounted sockets & devices disclosure
+    let socket_mounts: Vec<String> = sec
+        .mounts
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.destination.as_str(),
+                "/tmp/runtime/wayland-0" | "/tmp/.X11-unix" | "/tmp/xauth" | "/tmp/runtime/pulse-dir"
+            )
+        })
+        .map(|m| format!("{} -> {} ({})", m.source, m.destination, if m.rw { "rw" } else { "ro" }))
+        .collect();
+    out.push(CheckResult {
+        id: "sec_sockets".to_string(),
+        name: "Desktop Sockets & Attack Surface".to_string(),
+        status: CheckStatus::Pass,
+        summary: format!(
+            "{} desktop socket mount(s); Wayland/X11/PipeWire sockets increase host attack surface",
+            socket_mounts.len()
+        ),
+        details: socket_mounts,
+        fix: None,
+    });
+
+    out
 }
 
 #[cfg(test)]
@@ -717,5 +1071,74 @@ mod tests {
         let _report = run_checks(&paths);
         assert!(!paths.config_dir.exists());
         assert!(!paths.data_dir.exists());
+    }
+
+    #[test]
+    fn test_security_checks_hardened_and_normal_modes() {
+        let mut cfg = Config::default();
+        cfg.mode = OperatingMode::Hardened;
+
+        // Missing container -> NotApplicable
+        let missing = evaluate_container_security_checks(
+            &cfg,
+            None,
+            Some(Path::new("/home/akash")),
+            HostSecuritySupport::default(),
+        );
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].status, CheckStatus::NotApplicable);
+
+        // Hardened container -> all Pass (ro_rootfs Pass, network none Pass, caps ALL Pass)
+        let mut info = ContainerInspectInfo {
+            id: "cid".to_string(),
+            name: "archboat".to_string(),
+            running: true,
+            status: "running".to_string(),
+            image_id: "img".to_string(),
+            restart_policy: "no".to_string(),
+            labels: Default::default(),
+            security: crate::docker::ContainerSecurityInspect {
+                user: "1000:1000".to_string(),
+                privileged: false,
+                cap_drop: vec!["ALL".to_string()],
+                cap_add: Vec::new(),
+                security_opt: vec!["no-new-privileges:true".to_string()],
+                readonly_rootfs: true,
+                network_mode: "none".to_string(),
+                memory: 4 * 1024 * 1024 * 1024,
+                nano_cpus: 2_000_000_000,
+                pids_limit: Some(256),
+                mounts: Vec::new(),
+            },
+        };
+        let checks = evaluate_container_security_checks(
+            &cfg,
+            Some(&info),
+            Some(Path::new("/home/akash")),
+            HostSecuritySupport {
+                seccomp_builtin: true,
+                apparmor_available: false,
+                storage_opt_supported: false,
+            },
+        );
+        assert!(checks.iter().all(|c| c.status == CheckStatus::Pass));
+
+        // Mounting docker.sock must Fail
+        info.security.mounts.push(crate::docker::MountInspect {
+            mount_type: "bind".to_string(),
+            source: "/var/run/docker.sock".to_string(),
+            destination: "/var/run/docker.sock".to_string(),
+            rw: true,
+        });
+        let bad = evaluate_container_security_checks(
+            &cfg,
+            Some(&info),
+            Some(Path::new("/home/akash")),
+            HostSecuritySupport::default(),
+        );
+        assert_eq!(
+            bad.iter().find(|c| c.id == "sec_docker_sock").unwrap().status,
+            CheckStatus::Fail
+        );
     }
 }

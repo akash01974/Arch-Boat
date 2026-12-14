@@ -48,6 +48,54 @@ archboat update
 archboat logs --lines 50
 ```
 
+## Hardened Rough-Use Mode (`archboat sandbox`)
+
+ArchBoat supports two operating modes:
+- **Normal Mode (default):** Persistent container, optional `shared_folders`, standard Docker capabilities, bridge networking.
+- **Hardened Mode:** Designed for rough use, testing untrusted scripts/packages, and disposable resets:
+  - Explicit non-root `--user <uid>:<gid>`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, Docker seccomp (`builtin`), and AppArmor when supported by the host kernel.
+  - Host filesystem inaccessible (`shared_folders` disabled; `docker.sock` and host home never mounted).
+  - Read-only root filesystem (`--read-only`) by default with writable `tmpfs` (`/tmp`, `/var/tmp`, `/run`, `/tmp/runtime`) and persistent `/home/dev`.
+  - Configurable resource limits (`--memory 4g`, `--cpus 2`, `--pids-limit 256` by default) and network isolation (`--network none` by default).
+  - Preserves Wayland, XWayland (without `xhost +`), PipeWire audio, Intel GPU, and NVIDIA `prime` offload.
+
+```bash
+archboat sandbox status
+archboat sandbox enable
+archboat sandbox network disable   # or enable
+archboat sandbox limits --memory 4g --cpus 2 --pids 256 --readonly true
+archboat sandbox snapshot create clean-base
+archboat sandbox snapshot list
+archboat sandbox snapshot restore clean-base
+archboat sandbox reset             # resets rootfs from base image, preserves /home/dev
+archboat sandbox disable           # returns to Normal Mode
+```
+
+> **Threat Model & Known Limitations:** Docker container isolation reduces accidental host damage and blocks direct host filesystem/network access in Hardened Mode, **but it is not a VM or full security boundary**. Kernel vulnerabilities, container runtime bugs, and shared desktop sockets (Wayland, X11/XWayland, PipeWire, `/dev/dri`, NVIDIA device nodes) increase the host attack surface. Never run `archboat` if you require VM-grade isolation against hostile kernel/GUI exploits.
+
+## Full Desktop Display Mode (XFCE4)
+
+- **Architecture:** Runs TigerVNC (`Xvnc :99`) + `dbus-run-session startxfce4` inside the container over a private Unix domain socket (`/tmp/runtime/desktop/vnc.sock`, permissions `0600` inside a `0700` host directory) bridged through a Tauri 2 IPC `Channel` to `@novnc/novnc` in `archboat-gui`—with zero host TCP/VNC ports exposed.
+- **Modularity & Manifest:** Desktop packages (`tigervnc`, `xfce4-session`, `xfwm4`, `xfce4-panel`, `xfdesktop`, `xfce4-settings`, `xfce4-terminal`, `thunar`, `noto-fonts`, `xclip`, `xorg-xrandr`, `socat`, `dbus`, `adwaita-icon-theme`) are tracked separately in `~/.config/archboat/desktop-packages.toml` so base container installs remain minimal and desktop mode can be installed, restored, or uninstalled independently.
+- **GPU, Audio & Hardened Mode:** Uses Intel GPU by default with optional NVIDIA `prime` offload (`/usr/local/bin/prime`), and routes PipeWire audio via `PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native`. Fully compatible with Hardened Mode (`--cap-drop ALL`, `--read-only`, `--network none`) because `Xvnc` and `vnc.sock` live in writable `/tmp/runtime/desktop` and communicate over Unix sockets without network access.
+
+```bash
+archboat desktop install              # install XFCE4 + TigerVNC and write desktop-packages.toml
+archboat desktop start                # start Xvnc :99 + XFCE4
+archboat desktop status               # check install, runtime, socket, GPU renderer, and audio
+archboat desktop resolution           # show configured resolution
+archboat desktop resolution 1920x1080 # validate (640..=7680 x 480..=4320) and apply live via xrandr
+archboat desktop open                 # launch archboat-gui --desktop
+archboat desktop restart              # restart Xvnc + XFCE4
+archboat desktop stop                 # stop session and clean up locks/sockets
+archboat desktop uninstall            # disable desktop mode and remove desktop-packages.toml
+```
+
+- **Troubleshooting (Desktop Mode):**
+  - **Stale Xvfb/Xvnc lock or socket:** `archboat desktop start` and `archboat desktop stop` automatically clear stale `/tmp/.X99-lock`, `/tmp/.X11-unix/X99`, and `vnc.sock`. If the session still fails to bind, run `archboat desktop restart` or check `archboat logs`.
+  - **Resolution resize:** Run `archboat desktop resolution <W>x<H>` (or resize inside `archboat-gui` with `AcceptSetDesktopSize=1`); `xrandr --fb <W>x<H>` updates running sessions live.
+  - **Viewer reconnect:** If `archboat-gui --desktop` disconnects after a container or session restart, verify `archboat desktop status` shows `socket_ready` and reconnect from the GUI or re-run `archboat desktop open`.
+
 ## Building & Installing the Arch Package
 
 ```bash

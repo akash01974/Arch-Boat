@@ -76,7 +76,7 @@
             class:warn={check.status === 'Warn'}
             class:fail={check.status === 'Fail'}
           >
-            {check.status.toUpperCase()}
+            {check.status === 'NotApplicable' ? 'N/A' : check.status.toUpperCase()}
           </span>
         </div>
         <div style="margin-bottom: 6px;">{check.summary}</div>

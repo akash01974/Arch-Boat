@@ -9,6 +9,7 @@
     "check": "svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {
+    "@novnc/novnc": "^1.7.0",
     "@tauri-apps/api": "^2.2.0"
   },
   "devDependencies": {

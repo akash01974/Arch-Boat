@@ -9,6 +9,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, ValidatedFolder};
+use crate::security::{validate_sandbox_config, HostSecuritySupport, NetworkMode, OperatingMode};
 use crate::session::HostSession;
 use crate::{ArchBoatError, Result};
 
@@ -21,6 +22,9 @@ pub const LABEL_GPU_MODE: &str = "archboat.gpu_mode";
 pub const LABEL_CONFIG_HASH: &str = "archboat.config_hash";
 pub const LABEL_COMMIT_COUNT: &str = "archboat.commit_count";
 pub const LABEL_CREATED_AT: &str = "archboat.created_at";
+pub const LABEL_MODE: &str = "archboat.mode";
+pub const LABEL_NETWORK: &str = "archboat.network";
+pub const LABEL_SNAPSHOT_NAME: &str = "archboat.snapshot_name";
 
 pub const MIN_FREE_AFTER_OP_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 pub const EST_IMAGE_BUILD_BYTES: u64 = 1_600 * 1024 * 1024;
@@ -72,6 +76,7 @@ pub struct RunSpec<'a> {
     pub config_hash: &'a str,
     pub wayland_symlink: Option<&'a Path>,
     pub xauth_dir: &'a Path,
+    pub desktop_dir: Option<&'a Path>,
     pub session: &'a HostSession,
     pub validated_folders: &'a [ValidatedFolder],
     pub extra_env: &'a [(&'a str, &'a str)],
@@ -86,6 +91,7 @@ pub struct ExecSpec<'a> {
     pub prime: bool,
     pub session: &'a HostSession,
     pub has_xauth_file: bool,
+    pub exec_user: Option<(u32, u32)>,
     pub command: &'a [String],
 }
 
@@ -100,6 +106,35 @@ pub struct SnapshotImage {
     pub labels: BTreeMap<String, String>,
 }
 
+/// Parsed mount entry from `docker inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct MountInspect {
+    #[serde(rename = "Type", default)]
+    pub mount_type: String,
+    #[serde(rename = "Source", default)]
+    pub source: String,
+    #[serde(rename = "Destination", default)]
+    pub destination: String,
+    #[serde(rename = "RW", default)]
+    pub rw: bool,
+}
+
+/// Security-relevant runtime fields parsed from `docker inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct ContainerSecurityInspect {
+    pub user: String,
+    pub privileged: bool,
+    pub cap_drop: Vec<String>,
+    pub cap_add: Vec<String>,
+    pub security_opt: Vec<String>,
+    pub readonly_rootfs: bool,
+    pub network_mode: String,
+    pub memory: i64,
+    pub nano_cpus: i64,
+    pub pids_limit: Option<i64>,
+    pub mounts: Vec<MountInspect>,
+}
+
 /// Parsed container inspect details needed by `status` and reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ContainerInspectInfo {
@@ -110,6 +145,8 @@ pub struct ContainerInspectInfo {
     pub image_id: String,
     pub restart_policy: String,
     pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub security: ContainerSecurityInspect,
 }
 
 fn validate_identifier(kind: &str, value: &str) -> Result<()> {
@@ -209,8 +246,17 @@ pub fn compute_config_hash(
     validated_folders: &[ValidatedFolder],
 ) -> String {
     let mut hasher = Sha256::new();
-    let cpus_str = cfg
-        .cpus
+    let effective_cpus = if cfg.mode == OperatingMode::Hardened {
+        cfg.sandbox.cpus
+    } else {
+        cfg.cpus
+    };
+    let effective_mem = if cfg.mode == OperatingMode::Hardened {
+        cfg.sandbox.memory_limit.as_str()
+    } else {
+        cfg.memory_limit.as_str()
+    };
+    let cpus_str = effective_cpus
         .map(|c| format!("{c:.3}"))
         .unwrap_or_else(|| "all".to_string());
     let gids_str: Vec<String> = dri_gids.iter().map(u32::to_string).collect();
@@ -218,7 +264,7 @@ pub fn compute_config_hash(
         format!(
             "vol={};mem={};shm={};cpus={};gpu={};gids={};wl={};x11={};pulse={};",
             cfg.home_volume,
-            cfg.memory_limit,
+            effective_mem,
             cfg.shm_size,
             cpus_str,
             gpu_mode.as_str(),
@@ -229,16 +275,41 @@ pub fn compute_config_hash(
         )
         .as_bytes(),
     );
-    for folder in validated_folders {
+    if cfg.mode == OperatingMode::Hardened {
         hasher.update(
             format!(
-                "mount={}:{}:{};",
-                folder.host_path.display(),
-                folder.container_path.display(),
-                folder.read_only
+                "mode=hardened;net={};ro={};pids={};drop={};caps={};nnp={};sec={};aa={};sto={};wl_a={};x11_a={};aud_a={};gpu_a={};",
+                cfg.sandbox.network.as_str(),
+                cfg.sandbox.read_only_rootfs,
+                cfg.sandbox.pids_limit,
+                cfg.sandbox.drop_all_caps,
+                cfg.sandbox.add_caps.join(","),
+                cfg.sandbox.no_new_privileges,
+                cfg.sandbox.seccomp_profile,
+                cfg.sandbox.apparmor_profile.as_deref().unwrap_or("none"),
+                cfg.sandbox.storage_limit.as_deref().unwrap_or("none"),
+                cfg.sandbox.allow_wayland,
+                cfg.sandbox.allow_x11,
+                cfg.sandbox.allow_audio,
+                cfg.sandbox.allow_gpu,
             )
             .as_bytes(),
         );
+    } else {
+        for folder in validated_folders {
+            hasher.update(
+                format!(
+                    "mount={}:{}:{};",
+                    folder.host_path.display(),
+                    folder.container_path.display(),
+                    folder.read_only
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    if cfg.desktop.enabled {
+        hasher.update(b"desktop=1;");
     }
     let digest = hasher.finalize();
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -246,11 +317,36 @@ pub fn compute_config_hash(
 
 /// Build safe argument list for `docker run -d ...` (zero shell concatenation, no prune/privileged).
 pub fn build_run_args(spec: &RunSpec<'_>, hostname: &str) -> Result<Vec<String>> {
+    build_run_args_with_security(spec, hostname, HostSecuritySupport::default())
+}
+
+/// Build safe argument list for `docker run -d ...` using detected host security capabilities.
+pub fn build_run_args_with_security(
+    spec: &RunSpec<'_>,
+    hostname: &str,
+    security_support: HostSecuritySupport,
+) -> Result<Vec<String>> {
     validate_identifier("container_name", &spec.config.container_name)?;
     validate_identifier("home_volume", &spec.config.home_volume)?;
     validate_identifier("image_ref", spec.image_ref)?;
-    validate_identifier("memory_limit", &spec.config.memory_limit)?;
     validate_identifier("shm_size", &spec.config.shm_size)?;
+
+    let hardened = spec.config.mode == OperatingMode::Hardened;
+    if hardened {
+        validate_sandbox_config(&spec.config.sandbox)?;
+    }
+
+    let mem_limit = if hardened {
+        &spec.config.sandbox.memory_limit
+    } else {
+        &spec.config.memory_limit
+    };
+    validate_identifier("memory_limit", mem_limit)?;
+    let cpus = if hardened {
+        spec.config.sandbox.cpus
+    } else {
+        spec.config.cpus
+    };
 
     let dri_gids = sorted_dri_gids(spec.session);
     let dri_gids_csv: Vec<String> = dri_gids.iter().map(u32::to_string).collect();
@@ -270,30 +366,90 @@ pub fn build_run_args(spec: &RunSpec<'_>, hostname: &str) -> Result<Vec<String>>
         "--restart".to_string(),
         "no".to_string(),
         "--memory".to_string(),
-        spec.config.memory_limit.clone(),
+        mem_limit.clone(),
         "--shm-size".to_string(),
         spec.config.shm_size.clone(),
     ];
 
-    if let Some(cpus) = spec.config.cpus {
+    if let Some(cpus_val) = cpus {
         args.push("--cpus".to_string());
-        args.push(format!("{cpus}"));
+        args.push(format!("{cpus_val}"));
     }
 
-    if spec.gpu_mode == GpuMode::Nvidia {
+    let (uid, gid) = current_uid_gid();
+    if hardened {
+        let sb = &spec.config.sandbox;
+        args.push("--user".to_string());
+        args.push(format!("{uid}:{gid}"));
+        args.push("--pids-limit".to_string());
+        args.push(sb.pids_limit.to_string());
+        if sb.drop_all_caps {
+            args.push("--cap-drop".to_string());
+            args.push("ALL".to_string());
+        }
+        for cap in &sb.add_caps {
+            args.push("--cap-add".to_string());
+            args.push(cap.clone());
+        }
+        if sb.no_new_privileges {
+            args.push("--security-opt".to_string());
+            args.push("no-new-privileges:true".to_string());
+        }
+        if sb.seccomp_profile != "builtin" {
+            args.push("--security-opt".to_string());
+            args.push(format!("seccomp={}", sb.seccomp_profile));
+        }
+        if security_support.apparmor_available {
+            if let Some(aa) = &sb.apparmor_profile {
+                args.push("--security-opt".to_string());
+                args.push(format!("apparmor={aa}"));
+            }
+        }
+        if sb.network == NetworkMode::Disabled {
+            args.push("--network".to_string());
+            args.push("none".to_string());
+        }
+        if let Some(storage) = &sb.storage_limit {
+            if security_support.storage_opt_supported {
+                args.push("--storage-opt".to_string());
+                args.push(format!("size={storage}"));
+            }
+        }
+        if sb.read_only_rootfs {
+            args.push("--read-only".to_string());
+            for tmpfs_spec in [
+                "/tmp:rw,nosuid,nodev".to_string(),
+                "/var/tmp:rw,nosuid,nodev".to_string(),
+                "/run:rw,nosuid,nodev".to_string(),
+                format!("/tmp/runtime:rw,nosuid,nodev,uid={uid},gid={gid},mode=0700"),
+            ] {
+                args.push("--tmpfs".to_string());
+                args.push(tmpfs_spec);
+            }
+        }
+    }
+
+    let allow_gpu = !hardened || spec.config.sandbox.allow_gpu;
+    let allow_wayland = !hardened || spec.config.sandbox.allow_wayland;
+    let allow_x11 = !hardened || spec.config.sandbox.allow_x11;
+    let allow_audio = !hardened || spec.config.sandbox.allow_audio;
+
+    if allow_gpu && spec.gpu_mode == GpuMode::Nvidia {
         args.push("--gpus".to_string());
         args.push("all".to_string());
         args.push("-e".to_string());
         args.push("NVIDIA_DRIVER_CAPABILITIES=all".to_string());
     }
 
-    if Path::new("/dev/dri").exists() || !spec.session.dri_devices.is_empty() {
+    if allow_gpu && (Path::new("/dev/dri").exists() || !spec.session.dri_devices.is_empty()) {
         args.push("--device".to_string());
         args.push("/dev/dri".to_string());
     }
-    for gid in &dri_gids {
-        args.push("--group-add".to_string());
-        args.push(gid.to_string());
+    if allow_gpu {
+        for gid in &dri_gids {
+            args.push("--group-add".to_string());
+            args.push(gid.to_string());
+        }
     }
 
     args.push("-v".to_string());
@@ -301,21 +457,23 @@ pub fn build_run_args(spec: &RunSpec<'_>, hostname: &str) -> Result<Vec<String>>
     args.push("-e".to_string());
     args.push("XDG_RUNTIME_DIR=/tmp/runtime".to_string());
 
-    if let (Some(wl_link), true) = (spec.wayland_symlink, spec.session.wayland_socket_exists) {
-        args.push("-v".to_string());
-        args.push(format!("{}:/tmp/runtime/wayland-0", wl_link.display()));
-        args.push("-e".to_string());
-        args.push("WAYLAND_DISPLAY=wayland-0".to_string());
+    if allow_wayland {
+        if let (Some(wl_link), true) = (spec.wayland_symlink, spec.session.wayland_socket_exists) {
+            args.push("-v".to_string());
+            args.push(format!("{}:/tmp/runtime/wayland-0", wl_link.display()));
+            args.push("-e".to_string());
+            args.push("WAYLAND_DISPLAY=wayland-0".to_string());
+        }
     }
 
-    if spec.session.display.is_some() {
+    if allow_x11 && spec.session.display.is_some() {
         args.push("-v".to_string());
         args.push("/tmp/.X11-unix:/tmp/.X11-unix".to_string());
         args.push("-v".to_string());
         args.push(format!("{}:/tmp/xauth:ro", spec.xauth_dir.display()));
     }
 
-    if spec.session.pulse_socket_exists {
+    if allow_audio && spec.session.pulse_socket_exists {
         if let Some(pulse_dir) = spec.session.pulse_socket.as_ref().and_then(|p| p.parent()) {
             args.push("-v".to_string());
             args.push(format!("{}:/tmp/runtime/pulse-dir", pulse_dir.display()));
@@ -324,17 +482,27 @@ pub fn build_run_args(spec: &RunSpec<'_>, hostname: &str) -> Result<Vec<String>>
         }
     }
 
-    for folder in spec.validated_folders {
-        let mut mount = format!(
-            "{}:{}",
-            folder.host_path.display(),
-            folder.container_path.display()
-        );
-        if folder.read_only {
-            mount.push_str(":ro");
+    if spec.config.desktop.enabled {
+        if let Some(desktop_dir) = spec.desktop_dir {
+            args.push("-v".to_string());
+            args.push(format!("{}:/tmp/runtime/desktop", desktop_dir.display()));
         }
-        args.push("-v".to_string());
-        args.push(mount);
+    }
+
+    // Hardened mode keeps host filesystem inaccessible by never mounting shared_folders.
+    if !hardened {
+        for folder in spec.validated_folders {
+            let mut mount = format!(
+                "{}:{}",
+                folder.host_path.display(),
+                folder.container_path.display()
+            );
+            if folder.read_only {
+                mount.push_str(":ro");
+            }
+            args.push("-v".to_string());
+            args.push(mount);
+        }
     }
 
     for (k, v) in spec.extra_env {
@@ -342,6 +510,11 @@ pub fn build_run_args(spec: &RunSpec<'_>, hostname: &str) -> Result<Vec<String>>
         args.push(format!("{k}={v}"));
     }
 
+    let net_label = if hardened {
+        spec.config.sandbox.network.as_str()
+    } else {
+        NetworkMode::Bridge.as_str()
+    };
     for (k, v) in [
         (LABEL_MANAGED, "true".to_string()),
         (LABEL_ROLE, spec.role.to_string()),
@@ -351,6 +524,8 @@ pub fn build_run_args(spec: &RunSpec<'_>, hostname: &str) -> Result<Vec<String>>
         (LABEL_GPU_MODE, spec.gpu_mode.as_str().to_string()),
         (LABEL_CONFIG_HASH, spec.config_hash.to_string()),
         (LABEL_COMMIT_COUNT, spec.commit_count.to_string()),
+        (LABEL_MODE, spec.config.mode.as_str().to_string()),
+        (LABEL_NETWORK, net_label.to_string()),
     ] {
         args.push("--label".to_string());
         args.push(format!("{k}={v}"));
@@ -370,6 +545,10 @@ pub fn build_exec_args(spec: &ExecSpec<'_>) -> Result<Vec<String>> {
     }
 
     let mut args = vec!["exec".to_string()];
+    if let Some((uid, gid)) = spec.exec_user {
+        args.push("--user".to_string());
+        args.push(format!("{uid}:{gid}"));
+    }
     if spec.detached {
         args.push("-d".to_string());
     }
@@ -588,6 +767,8 @@ struct RawContainerInspect {
     host_config: RawHostConfig,
     #[serde(rename = "Config")]
     config: RawContainerConfig,
+    #[serde(rename = "Mounts", default)]
+    mounts: Vec<MountInspect>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -602,6 +783,24 @@ struct RawContainerState {
 struct RawHostConfig {
     #[serde(rename = "RestartPolicy")]
     restart_policy: RawRestartPolicy,
+    #[serde(rename = "Privileged", default)]
+    privileged: bool,
+    #[serde(rename = "CapDrop", default)]
+    cap_drop: Option<Vec<String>>,
+    #[serde(rename = "CapAdd", default)]
+    cap_add: Option<Vec<String>>,
+    #[serde(rename = "SecurityOpt", default)]
+    security_opt: Option<Vec<String>>,
+    #[serde(rename = "ReadonlyRootfs", default)]
+    readonly_rootfs: bool,
+    #[serde(rename = "NetworkMode", default)]
+    network_mode: String,
+    #[serde(rename = "Memory", default)]
+    memory: i64,
+    #[serde(rename = "NanoCpus", default)]
+    nano_cpus: i64,
+    #[serde(rename = "PidsLimit", default)]
+    pids_limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -612,6 +811,8 @@ struct RawRestartPolicy {
 
 #[derive(Debug, Deserialize)]
 struct RawContainerConfig {
+    #[serde(rename = "User", default)]
+    user: String,
     #[serde(rename = "Labels")]
     labels: Option<BTreeMap<String, String>>,
 }
@@ -685,6 +886,19 @@ pub fn inspect_container(name: &str) -> Result<Option<ContainerInspectInfo>> {
         image_id: item.image,
         restart_policy: item.host_config.restart_policy.name,
         labels: item.config.labels.unwrap_or_default(),
+        security: ContainerSecurityInspect {
+            user: item.config.user,
+            privileged: item.host_config.privileged,
+            cap_drop: item.host_config.cap_drop.unwrap_or_default(),
+            cap_add: item.host_config.cap_add.unwrap_or_default(),
+            security_opt: item.host_config.security_opt.unwrap_or_default(),
+            readonly_rootfs: item.host_config.readonly_rootfs,
+            network_mode: item.host_config.network_mode,
+            memory: item.host_config.memory,
+            nano_cpus: item.host_config.nano_cpus,
+            pids_limit: item.host_config.pids_limit,
+            mounts: item.mounts,
+        },
     }))
 }
 
@@ -971,6 +1185,7 @@ mod tests {
             config_hash: "abc123",
             wayland_symlink: Some(&wl_link),
             xauth_dir: &xauth_dir,
+            desktop_dir: None,
             session: &sess,
             validated_folders: &[],
             extra_env: &[],
@@ -1028,6 +1243,7 @@ mod tests {
             config_hash: "xyz",
             wayland_symlink: None,
             xauth_dir: &xauth_dir,
+            desktop_dir: None,
             session: &sess,
             validated_folders: &[folder],
             extra_env: &[],
@@ -1054,6 +1270,7 @@ mod tests {
             prime: false,
             session: &sess,
             has_xauth_file: false,
+            exec_user: None,
             command: &cmd,
         })
         .unwrap();
@@ -1071,11 +1288,13 @@ mod tests {
             prime: true,
             session: &sess,
             has_xauth_file: true,
+            exec_user: Some((1000, 1000)),
             command: &cmd,
         })
         .unwrap();
         let joined_prime = with_prime.join(" ");
         assert!(joined_prime.contains("XAUTHORITY=/tmp/xauth/auth"));
+        assert!(joined_prime.contains("--user 1000:1000"));
         assert_eq!(
             &with_prime[with_prime.len() - 3..],
             ["/usr/local/bin/prime", "glxinfo", "-B"]
@@ -1148,6 +1367,7 @@ mod tests {
             prime: false,
             session: &sess,
             has_xauth_file: false,
+            exec_user: None,
             command: &cmd,
         })
         .unwrap();
@@ -1157,10 +1377,128 @@ mod tests {
     }
 
     #[test]
+    fn test_run_args_hardened_mode_isolation_and_limits() {
+        let mut cfg = Config::default();
+        cfg.mode = OperatingMode::Hardened;
+        let sess = sample_session();
+        let folder = ValidatedFolder {
+            host_path: PathBuf::from("/home/akash/Projects"),
+            container_path: PathBuf::from("/home/dev/Projects"),
+            read_only: false,
+            sensitive_warning: None,
+        };
+        let hash = compute_config_hash(&cfg, GpuMode::Nvidia, &[983, 987], true, true, true, &[folder.clone()]);
+        let spec = RunSpec {
+            config: &cfg,
+            image_ref: "archboat:latest",
+            role: "runtime",
+            instance: "archboat",
+            gpu_mode: GpuMode::Nvidia,
+            commit_count: 0,
+            config_hash: &hash,
+            wayland_symlink: Some(Path::new("/home/akash/.local/share/archboat/wayland-sock")),
+            xauth_dir: Path::new("/home/akash/.local/share/archboat/x"),
+            desktop_dir: None,
+            session: &sess,
+            validated_folders: &[folder],
+            extra_env: &[],
+        };
+        let support = HostSecuritySupport {
+            seccomp_builtin: true,
+            apparmor_available: true,
+            storage_opt_supported: false,
+        };
+        let args = build_run_args_with_security(&spec, "LEO", support).unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("--cap-drop ALL"));
+        assert!(joined.contains("--security-opt no-new-privileges:true"));
+        assert!(joined.contains("--security-opt apparmor=docker-default"));
+        assert!(joined.contains("--read-only"));
+        assert!(joined.contains("--pids-limit 256"));
+        assert!(joined.contains("--memory 4g"));
+        assert!(joined.contains("--cpus 2"));
+        assert!(joined.contains("--network none"));
+        assert!(joined.contains("--user "));
+        assert!(!joined.contains("--privileged"));
+        assert!(!joined.contains("/home/akash/Projects:/home/dev/Projects"));
+        assert!(joined.contains("--gpus all"));
+        assert!(joined.contains("WAYLAND_DISPLAY=wayland-0"));
+        assert!(joined.contains("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native"));
+    }
+
+    #[test]
     fn test_docker_cli_rejects_prune_commands() {
         let err = DockerCli::run_capture(&["system".to_string(), "prune".to_string(), "-f".to_string()]);
         assert!(err.is_err());
         let err2 = DockerCli::run_capture(&["image".to_string(), "prune".to_string()]);
         assert!(err2.is_err());
+    }
+
+    #[test]
+    fn test_desktop_mount_and_config_hash_in_normal_and_hardened_modes() {
+        let mut cfg = Config::default();
+        let sess = sample_session();
+        let desktop_dir = PathBuf::from("/home/akash/.local/share/archboat/desktop");
+        let xauth_dir = PathBuf::from("/home/akash/.local/share/archboat/x");
+
+        let hash_disabled =
+            compute_config_hash(&cfg, GpuMode::IntelOnly, &[983], true, true, true, &[]);
+
+        // Changing resolution/use_prime while disabled must not alter hash.
+        cfg.desktop.resolution = "1920x1080".to_string();
+        cfg.desktop.use_prime = true;
+        let hash_disabled_2 =
+            compute_config_hash(&cfg, GpuMode::IntelOnly, &[983], true, true, true, &[]);
+        assert_eq!(hash_disabled, hash_disabled_2);
+
+        // Disabled -> no desktop mount.
+        let spec_disabled = RunSpec {
+            config: &cfg,
+            image_ref: "archboat:latest",
+            role: "runtime",
+            instance: "archboat",
+            gpu_mode: GpuMode::IntelOnly,
+            commit_count: 0,
+            config_hash: &hash_disabled,
+            wayland_symlink: None,
+            xauth_dir: &xauth_dir,
+            desktop_dir: Some(&desktop_dir),
+            session: &sess,
+            validated_folders: &[],
+            extra_env: &[],
+        };
+        let args_disabled = build_run_args(&spec_disabled, "LEO").unwrap();
+        assert!(!args_disabled.join(" ").contains("/tmp/runtime/desktop"));
+
+        // Enabled -> hash changes, and mount is present in both Normal and Hardened modes.
+        cfg.desktop.enabled = true;
+        let hash_enabled =
+            compute_config_hash(&cfg, GpuMode::IntelOnly, &[983], true, true, true, &[]);
+        assert_ne!(hash_disabled, hash_enabled);
+
+        let expected_mount = format!("{}:/tmp/runtime/desktop", desktop_dir.display());
+        for mode in [OperatingMode::Normal, OperatingMode::Hardened] {
+            cfg.mode = mode;
+            let spec_enabled = RunSpec {
+                config: &cfg,
+                image_ref: "archboat:latest",
+                role: "runtime",
+                instance: "archboat",
+                gpu_mode: GpuMode::IntelOnly,
+                commit_count: 0,
+                config_hash: &hash_enabled,
+                wayland_symlink: None,
+                xauth_dir: &xauth_dir,
+                desktop_dir: Some(&desktop_dir),
+                session: &sess,
+                validated_folders: &[],
+                extra_env: &[],
+            };
+            let args = build_run_args(&spec_enabled, "LEO").unwrap();
+            assert!(
+                args.contains(&expected_mount),
+                "expected desktop mount in mode {mode:?}"
+            );
+        }
     }
 }

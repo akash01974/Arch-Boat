@@ -1,9 +1,9 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 
 export interface CheckResult {
   id: string;
   name: string;
-  status: 'Pass' | 'Warn' | 'Fail';
+  status: 'Pass' | 'Warn' | 'Fail' | 'NotApplicable';
   summary: string;
   details: string[];
   fix: string | null;
@@ -58,6 +58,34 @@ export interface SharedFolder {
   read_only: boolean;
 }
 
+export type OperatingMode = 'normal' | 'hardened';
+export type NetworkMode = 'bridge' | 'disabled';
+
+export interface SandboxConfig {
+  network: NetworkMode;
+  read_only_rootfs: boolean;
+  pids_limit: number;
+  memory_limit: string;
+  cpus: number | null;
+  storage_limit: string | null;
+  drop_all_caps: boolean;
+  add_caps: string[];
+  no_new_privileges: boolean;
+  seccomp_profile: string;
+  apparmor_profile: string | null;
+  allow_wayland: boolean;
+  allow_x11: boolean;
+  allow_audio: boolean;
+  allow_gpu: boolean;
+}
+
+export interface SandboxSnapshotInfo {
+  name: string;
+  id: string;
+  tag: string;
+  created_at_epoch: number;
+}
+
 export interface Config {
   container_name: string;
   image_name: string;
@@ -72,6 +100,8 @@ export interface Config {
   prime_apps: Record<string, boolean>;
   exported_apps: string[];
   unexported_apps: string[];
+  mode: OperatingMode;
+  sandbox: SandboxConfig;
 }
 
 export interface DesktopEntry {
@@ -131,6 +161,17 @@ export interface AurPreview {
   dep_report: AurDepReport;
 }
 
+export interface DesktopStatus {
+  installed: boolean;
+  running: boolean;
+  socket_ready: boolean;
+  host_socket_path: string | null;
+  resolution: string;
+  backend: string;
+  gpu_renderer: string | null;
+  audio_ready: boolean;
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -172,4 +213,45 @@ export const api = {
   getConfig: () => invoke<Config>('get_config'),
   saveConfig: (cfg: Config) => invoke<void>('save_config', { cfg }),
   setAutostart: (enabled: boolean) => invoke<void>('set_autostart', { enabled }),
+  sandboxListSnapshots: () => invoke<SandboxSnapshotInfo[]>('sandbox_list_snapshots'),
+  sandboxCreateSnapshot: (name: string) =>
+    invoke<SandboxSnapshotInfo>('sandbox_create_snapshot', { name }),
+  sandboxRestoreSnapshot: (name: string) =>
+    invoke<void>('sandbox_restore_snapshot', { name }),
+  sandboxResetEnv: (purgeHome: boolean, confirmName?: string) =>
+    invoke<void>('sandbox_reset_env', { purgeHome, confirmName: confirmName ?? null }),
+  sandboxApplyConfig: (mode: OperatingMode, sandbox: SandboxConfig) =>
+    invoke<void>('sandbox_apply_config', { mode, sandbox }),
+  desktopStatus: () => invoke<DesktopStatus>('desktop_status'),
+  desktopInstall: () => invoke<void>('desktop_install'),
+  desktopUninstall: () => invoke<void>('desktop_uninstall'),
+  desktopStart: () => invoke<void>('desktop_start'),
+  desktopStop: () => invoke<void>('desktop_stop'),
+  desktopRestart: () => invoke<void>('desktop_restart'),
+  desktopSetResolution: (resolution: string) =>
+    invoke<void>('desktop_set_resolution', { resolution }),
+  desktopSetPrime: (usePrime: boolean) => invoke<void>('desktop_set_prime', { usePrime }),
+  desktopInitialTab: () => invoke<'desktop' | 'dashboard'>('desktop_initial_tab'),
+  desktopConnect: (onData: (bytes: Uint8Array) => void) => {
+    const channel = new Channel<number[] | Uint8Array>();
+    channel.onmessage = (msg) => {
+      if (msg instanceof Uint8Array) {
+        onData(msg);
+      } else if (Array.isArray(msg)) {
+        onData(new Uint8Array(msg));
+      } else if (msg && typeof msg === 'object' && 'buffer' in msg) {
+        onData(new Uint8Array(msg as ArrayBuffer));
+      }
+    };
+    return invoke<void>('desktop_connect', { channel });
+  },
+  desktopSend: (bytes: number[]) => invoke<void>('desktop_send', { bytes }),
+  desktopDisconnect: () => invoke<void>('desktop_disconnect'),
+  desktopSetFullscreen: (fullscreen: boolean) =>
+    invoke<boolean>('desktop_set_fullscreen', { fullscreen }),
+  desktopIsFullscreen: () => invoke<boolean>('desktop_is_fullscreen'),
+  desktopWorkArea: () =>
+    invoke<{ logical_width: number; logical_height: number; scale_factor: number }>(
+      'desktop_work_area',
+    ),
 };
