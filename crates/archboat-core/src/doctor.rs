@@ -800,6 +800,8 @@ pub fn evaluate_container_security_checks(
                     && m.destination != "/tmp/runtime/wayland-0"
                     && m.destination != "/tmp/xauth"
                     && m.destination != "/tmp/runtime/pulse-dir"
+                    && m.destination != "/tmp/runtime/desktop"
+                    && m.destination != "/tmp/runtime/proxy"
             })
             .map(|m| format!("{} -> {}", m.source, m.destination))
             .collect()
@@ -1075,8 +1077,10 @@ mod tests {
 
     #[test]
     fn test_security_checks_hardened_and_normal_modes() {
-        let mut cfg = Config::default();
-        cfg.mode = OperatingMode::Hardened;
+        let cfg = Config {
+            mode: OperatingMode::Hardened,
+            ..Default::default()
+        };
 
         // Missing container -> NotApplicable
         let missing = evaluate_container_security_checks(
@@ -1139,6 +1143,92 @@ mod tests {
         assert_eq!(
             bad.iter().find(|c| c.id == "sec_docker_sock").unwrap().status,
             CheckStatus::Fail
+        );
+    }
+
+    #[test]
+    fn test_sec_host_home_excludes_archboat_runtime_mounts_but_flags_user_mounts() {
+        let mut info = ContainerInspectInfo {
+            id: "cid".to_string(),
+            name: "archboat".to_string(),
+            running: true,
+            status: "running".to_string(),
+            image_id: "img".to_string(),
+            restart_policy: "no".to_string(),
+            labels: Default::default(),
+            security: crate::docker::ContainerSecurityInspect {
+                mounts: vec![
+                    crate::docker::MountInspect {
+                        mount_type: "bind".to_string(),
+                        source: "/home/akash/.local/share/archboat/desktop".to_string(),
+                        destination: "/tmp/runtime/desktop".to_string(),
+                        rw: true,
+                    },
+                    crate::docker::MountInspect {
+                        mount_type: "bind".to_string(),
+                        source: "/home/akash/.local/share/archboat/proxy".to_string(),
+                        destination: "/tmp/runtime/proxy".to_string(),
+                        rw: true,
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+
+        let hardened_cfg = Config {
+            mode: OperatingMode::Hardened,
+            ..Default::default()
+        };
+        let normal_cfg = Config::default();
+
+        for cfg in [&hardened_cfg, &normal_cfg] {
+            let checks = evaluate_container_security_checks(
+                cfg,
+                Some(&info),
+                Some(Path::new("/home/akash")),
+                HostSecuritySupport::default(),
+            );
+            assert_eq!(
+                checks.iter().find(|c| c.id == "sec_host_home").unwrap().status,
+                CheckStatus::Pass
+            );
+        }
+
+        // User host-home bind mount must still Fail in Hardened and Warn in Normal.
+        info.security.mounts.push(crate::docker::MountInspect {
+            mount_type: "bind".to_string(),
+            source: "/home/akash/Documents".to_string(),
+            destination: "/home/dev/Documents".to_string(),
+            rw: true,
+        });
+        let hardened_checks = evaluate_container_security_checks(
+            &hardened_cfg,
+            Some(&info),
+            Some(Path::new("/home/akash")),
+            HostSecuritySupport::default(),
+        );
+        assert_eq!(
+            hardened_checks
+                .iter()
+                .find(|c| c.id == "sec_host_home")
+                .unwrap()
+                .status,
+            CheckStatus::Fail
+        );
+
+        let normal_checks = evaluate_container_security_checks(
+            &normal_cfg,
+            Some(&info),
+            Some(Path::new("/home/akash")),
+            HostSecuritySupport::default(),
+        );
+        assert_eq!(
+            normal_checks
+                .iter()
+                .find(|c| c.id == "sec_host_home")
+                .unwrap()
+                .status,
+            CheckStatus::Warn
         );
     }
 }

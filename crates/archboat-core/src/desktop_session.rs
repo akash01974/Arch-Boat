@@ -257,6 +257,7 @@ fn is_container_socket(container_name: &str, uid: u32, gid: u32, path: &str) -> 
 
 /// Install the TigerVNC + XFCE4 desktop packages inside the container and enable desktop mode.
 pub fn install_desktop(paths: &Paths, cfg: &mut Config) -> Result<()> {
+    crate::packages::ensure_packages_mutable(cfg)?;
     start(paths, cfg, &StartOptions::default())?;
     check_free_disk_gate(&docker_root_dir(), EST_PACKAGE_OP_BYTES)?;
 
@@ -323,6 +324,14 @@ pub fn uninstall_desktop(paths: &Paths, cfg: &mut Config) -> Result<()> {
 /// Restore `desktop-packages.toml` packages into a newly created container when desktop mode is enabled.
 pub fn restore_desktop_packages(paths: &Paths, cfg: &Config) -> Result<()> {
     if !cfg.desktop.enabled {
+        return Ok(());
+    }
+    if cfg.mode == crate::security::OperatingMode::Hardened {
+        let _ = append_log(
+            &paths.logs_dir,
+            "INFO",
+            "Skipping desktop package restore in Hardened mode (read-only rootfs)",
+        );
         return Ok(());
     }
     let manifest = PackagesManifest::load_or_default(&paths.desktop_packages_file)?;
@@ -806,5 +815,18 @@ OpenGL core profile version string: 4.6
         assert!(script.contains("pkill -KILL -f '[X]vnc :99' >/dev/null 2>&1 || true"));
         assert!(script.contains("pkill -TERM -x xfce4-session >/dev/null 2>&1 || true"));
         assert!(script.contains("pkill -TERM -x vncconfig >/dev/null 2>&1 || true"));
+    }
+
+    #[test]
+    fn test_install_desktop_blocked_in_hardened_mode() {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::from_roots(tmp.path(), tmp.path());
+        let mut cfg = Config {
+            mode: crate::security::OperatingMode::Hardened,
+            ..Default::default()
+        };
+        let err = install_desktop(&paths, &mut cfg).unwrap_err();
+        assert!(err.to_string().contains("Hardened mode"));
+        assert!(!cfg.desktop.enabled);
     }
 }

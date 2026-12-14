@@ -579,28 +579,56 @@ pub fn clamp_window_to_work_area(window: &tauri::WebviewWindow, prefer_desktop_s
     };
     let work = monitor.work_area();
     let scale = monitor.scale_factor().max(1.0);
-    let max_w = ((work.size.width as f64) * 0.94).round().max(820.0) as u32;
-    let max_h = ((work.size.height as f64) * 0.94).round().max(560.0) as u32;
 
     let current = window
         .inner_size()
         .unwrap_or(tauri::PhysicalSize::new(1060, 720));
-    let target_w = if prefer_desktop_size {
-        ((1280.0 * scale).round() as u32).min(max_w)
-    } else {
-        current.width.min(max_w)
-    };
-    let target_h = if prefer_desktop_size {
-        ((800.0 * scale).round() as u32).min(max_h)
-    } else {
-        current.height.min(max_h)
-    };
+    let (target_w, target_h) = compute_clamped_window_size(
+        work.size.width,
+        work.size.height,
+        scale,
+        current.width,
+        current.height,
+        prefer_desktop_size,
+    );
 
     if target_w != current.width || target_h != current.height || prefer_desktop_size {
         let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
             target_w, target_h,
         )));
     }
+}
+
+/// Pure sizing policy: 94% of the work area, never above the work area itself and
+/// never below a small-display floor smaller than the work area.
+pub(crate) fn compute_clamped_window_size(
+    work_w: u32,
+    work_h: u32,
+    scale: f64,
+    current_w: u32,
+    current_h: u32,
+    prefer_desktop_size: bool,
+) -> (u32, u32) {
+    let max_w = ((work_w as f64) * 0.94)
+        .round()
+        .max(work_w.min(820) as f64)
+        .min(work_w as f64) as u32;
+    let max_h = ((work_h as f64) * 0.94)
+        .round()
+        .max(work_h.min(560) as f64)
+        .min(work_h as f64) as u32;
+
+    let target_w = if prefer_desktop_size {
+        ((1280.0 * scale).round() as u32).min(max_w)
+    } else {
+        current_w.min(max_w)
+    };
+    let target_h = if prefer_desktop_size {
+        ((800.0 * scale).round() as u32).min(max_h)
+    } else {
+        current_h.min(max_h)
+    };
+    (target_w, target_h)
 }
 
 #[tauri::command]
@@ -651,4 +679,46 @@ pub fn desktop_work_area(window: tauri::WebviewWindow) -> Result<WorkAreaInfo, S
         logical_height: ((work.size.height as f64) / scale).round() as u32,
         scale_factor: scale,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_clamped_window_size;
+
+    #[test]
+    fn small_display_never_exceeds_work_area() {
+        let (w, h) = compute_clamped_window_size(800, 480, 1.0, 1060, 720, true);
+        assert!(w <= 800, "width {w} exceeds small work area");
+        assert!(h <= 480, "height {h} exceeds small work area");
+        assert_eq!((w, h), (800, 480));
+    }
+
+    #[test]
+    fn standard_display_desktop_size_fits() {
+        let (w, h) = compute_clamped_window_size(1920, 1080, 1.0, 1060, 720, true);
+        assert_eq!((w, h), (1280, 800));
+    }
+
+    #[test]
+    fn standard_display_keeps_smaller_current_size() {
+        let (w, h) = compute_clamped_window_size(1920, 1080, 1.0, 1060, 720, false);
+        assert_eq!((w, h), (1060, 720));
+    }
+
+    #[test]
+    fn standard_display_clamps_oversized_current_window() {
+        let (w, h) = compute_clamped_window_size(1920, 1080, 1.0, 1900, 1070, false);
+        assert_eq!((w, h), (1805, 1015));
+    }
+
+    #[test]
+    fn hidpi_display_clamped_within_94_percent() {
+        let (work_w, work_h) = (2560u32, 1440u32);
+        let (w, h) = compute_clamped_window_size(work_w, work_h, 2.0, 1060, 720, true);
+        let cap_w = ((work_w as f64) * 0.94).round() as u32;
+        let cap_h = ((work_h as f64) * 0.94).round() as u32;
+        assert!(w <= cap_w, "width {w} above 94% cap {cap_w}");
+        assert!(h <= cap_h, "height {h} above 94% cap {cap_h}");
+        assert_eq!((w, h), (cap_w, cap_h));
+    }
 }

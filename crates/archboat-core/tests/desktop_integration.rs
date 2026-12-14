@@ -73,10 +73,12 @@ fn test_desktop_export_launch_from_stopped_and_cleanup() {
     };
 
     let pid = std::process::id();
-    let mut cfg = Config::default();
-    cfg.container_name = format!("archboat-it-desk-{pid}");
-    cfg.home_volume = format!("archboat-it-desk-home-{pid}");
-    cfg.image_name = "archboat:latest".to_string();
+    let cfg = Config {
+        container_name: format!("archboat-it-desk-{pid}"),
+        home_volume: format!("archboat-it-desk-home-{pid}"),
+        image_name: "archboat:latest".to_string(),
+        ..Default::default()
+    };
     cfg.save(&paths.config_file).unwrap();
 
     let _guard = DeskTestCleanupGuard {

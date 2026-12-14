@@ -66,11 +66,13 @@ fn test_desktop_session_install_lifecycle_gpu_audio_persistence_and_hardened() {
     let paths = Paths::from_roots(&cfg_root, &data_root);
 
     let pid = std::process::id();
-    let mut cfg = Config::default();
-    cfg.container_name = format!("archboat-it-xfce-{pid}");
-    cfg.home_volume = format!("archboat-it-xfce-home-{pid}");
-    cfg.image_name = "archboat:latest".to_string();
-    cfg.mode = OperatingMode::Normal;
+    let mut cfg = Config {
+        container_name: format!("archboat-it-xfce-{pid}"),
+        home_volume: format!("archboat-it-xfce-home-{pid}"),
+        image_name: "archboat:latest".to_string(),
+        mode: OperatingMode::Normal,
+        ..Default::default()
+    };
     cfg.save(&paths.config_file).unwrap();
 
     let _guard = DesktopSessionCleanupGuard {

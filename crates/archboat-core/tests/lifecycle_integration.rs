@@ -71,12 +71,14 @@ fn test_lifecycle_persistence_reconcile_and_rollback() {
     };
 
     let pid = std::process::id();
-    let mut cfg = Config::default();
-    cfg.container_name = format!("archboat-it-{pid}");
-    cfg.image_name = format!("archboat-it-img:{pid}");
-    cfg.home_volume = format!("archboat-it-home-{pid}");
-    cfg.memory_limit = "2g".to_string();
-    cfg.shm_size = "512m".to_string();
+    let cfg = Config {
+        container_name: format!("archboat-it-{pid}"),
+        image_name: format!("archboat-it-img:{pid}"),
+        home_volume: format!("archboat-it-home-{pid}"),
+        memory_limit: "2g".to_string(),
+        shm_size: "512m".to_string(),
+        ..Default::default()
+    };
 
     let guard = TestCleanupGuard {
         paths: paths.clone(),
@@ -307,12 +309,14 @@ fn test_rebuild_image_flattens_snapshots_on_test_resources() {
     };
 
     let pid = std::process::id();
-    let mut cfg = Config::default();
-    cfg.container_name = format!("archboat-it-reb-{pid}");
-    cfg.image_name = format!("archboat-it-reb-img:{pid}");
-    cfg.home_volume = format!("archboat-it-reb-home-{pid}");
-    cfg.memory_limit = "2g".to_string();
-    cfg.shm_size = "512m".to_string();
+    let cfg = Config {
+        container_name: format!("archboat-it-reb-{pid}"),
+        image_name: format!("archboat-it-reb-img:{pid}"),
+        home_volume: format!("archboat-it-reb-home-{pid}"),
+        memory_limit: "2g".to_string(),
+        shm_size: "512m".to_string(),
+        ..Default::default()
+    };
 
     let guard = TestCleanupGuard {
         paths: paths.clone(),

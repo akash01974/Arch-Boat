@@ -73,11 +73,13 @@ fn test_packages_sync_restore_and_aur_preview() {
     };
 
     let pid = std::process::id();
-    let mut cfg = Config::default();
-    cfg.container_name = format!("archboat-it-pkg-{pid}");
-    cfg.home_volume = format!("archboat-it-pkg-home-{pid}");
-    // Reuse already-built archboat:latest; cleanup guard does NOT delete cfg.image_name.
-    cfg.image_name = "archboat:latest".to_string();
+    let cfg = Config {
+        container_name: format!("archboat-it-pkg-{pid}"),
+        home_volume: format!("archboat-it-pkg-home-{pid}"),
+        // Reuse already-built archboat:latest; cleanup guard does NOT delete cfg.image_name.
+        image_name: "archboat:latest".to_string(),
+        ..Default::default()
+    };
 
     let _guard = PkgTestCleanupGuard {
         paths: paths.clone(),

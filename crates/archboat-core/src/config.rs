@@ -407,12 +407,16 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("archboat/config.toml");
 
-        let mut cfg = Config::default();
-        cfg.memory_limit = "8g".to_string();
-        cfg.autostart = true;
-        cfg.desktop.enabled = true;
-        cfg.desktop.resolution = "1920x1080".to_string();
-        cfg.desktop.use_prime = true;
+        let mut cfg = Config {
+            memory_limit: "8g".to_string(),
+            autostart: true,
+            desktop: DesktopConfig {
+                enabled: true,
+                resolution: "1920x1080".to_string(),
+                use_prime: true,
+            },
+            ..Default::default()
+        };
         cfg.prime_apps.insert("blender".to_string(), true);
         cfg.unexported_apps.push("qv4l2".to_string());
         cfg.shared_folders.push(SharedFolder {

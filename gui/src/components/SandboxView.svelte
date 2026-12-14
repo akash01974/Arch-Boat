@@ -45,7 +45,7 @@
     message = '';
     try {
       await api.sandboxApplyConfig(cfg.mode, cfg.sandbox);
-      message = `Saved ${cfg.mode} mode settings. Reset or start the container to apply to runtime.`;
+      message = `Saved ${cfg.mode} mode settings. Recreate or reset the container to apply to runtime.`;
       await refresh();
     } catch (e) {
       error = String(e);

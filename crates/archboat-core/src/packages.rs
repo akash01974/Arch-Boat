@@ -474,12 +474,24 @@ pub fn search_aur(query: &str) -> Result<Vec<AurSearchEntry>> {
         .collect())
 }
 
+/// Guard against mutating container packages in Hardened mode.
+pub fn ensure_packages_mutable(cfg: &Config) -> Result<()> {
+    if cfg.mode == crate::security::OperatingMode::Hardened {
+        return Err(ArchBoatError::PackageCommand {
+            command: "pacman".to_string(),
+            message: "Package installation, removal, and in-place updates are blocked in Hardened mode (read-only rootfs, dropped capabilities, and no-new-privileges). Switch to Isolated or Normal mode to install packages, then snapshot or switch back to Hardened mode.".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Install official repository packages safely (`pacman -Syu --needed`) and sync `packages.toml`.
 pub fn install_pacman(
     paths: &Paths,
     cfg: &Config,
     pkgs: &[String],
 ) -> Result<PackagesManifest> {
+    ensure_packages_mutable(cfg)?;
     let args = build_pacman_install_args(pkgs)?;
     check_free_disk_gate(&docker_root_dir(), EST_PACKAGE_OP_BYTES)?;
     docker_exec_inherit(&cfg.container_name, &args)?;
@@ -505,6 +517,7 @@ pub fn remove_pacman(
     cfg: &Config,
     pkgs: &[String],
 ) -> Result<PackagesManifest> {
+    ensure_packages_mutable(cfg)?;
     let args = build_pacman_remove_args(pkgs)?;
     docker_exec_inherit(&cfg.container_name, &args)?;
     let manifest = sync_manifest_from_container(paths, cfg)?;
@@ -538,6 +551,7 @@ fn aur_cache_dir(pkgname: &str) -> String {
 /// Clone/update an AUR package repo inside `/home/dev/.cache/archboat/aur/<pkgname>` and load its
 /// `PKGBUILD`, `.install` (if present), and virtual-`provides`-aware dependency report.
 pub fn fetch_aur_preview(cfg: &Config, pkgname: &str) -> Result<AurPreview> {
+    ensure_packages_mutable(cfg)?;
     validate_pkg_name(pkgname)?;
     let pkgdir = aur_cache_dir(pkgname);
     let repo_url = format!("https://aur.archlinux.org/{pkgname}.git");
@@ -673,6 +687,7 @@ pub fn build_reviewed_aur(
     preview: &AurPreview,
     approval: &ReviewedApproval,
 ) -> Result<PackagesManifest> {
+    ensure_packages_mutable(cfg)?;
     validate_pkg_name(&preview.pkgname)?;
     if !preview.dep_report.missing_aur_deps.is_empty() {
         return Err(ArchBoatError::PackageCommand {
@@ -873,5 +888,33 @@ multilib/lib32-mesa 24.3.1-1 [installed: 24.2.0-1]
                 "--noconfirm"
             ]
         );
+    }
+
+    #[test]
+    fn test_hardened_mode_blocks_package_mutations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::from_roots(tmp.path(), tmp.path());
+        let cfg = Config {
+            mode: crate::security::OperatingMode::Hardened,
+            ..Default::default()
+        };
+        let pkgs = vec!["htop".to_string()];
+
+        assert!(ensure_packages_mutable(&cfg).is_err());
+        assert!(install_pacman(&paths, &cfg, &pkgs).is_err());
+        assert!(remove_pacman(&paths, &cfg, &pkgs).is_err());
+        assert!(fetch_aur_preview(&cfg, "yay-bin").is_err());
+
+        let preview = AurPreview {
+            pkgname: "yay-bin".to_string(),
+            pkgbuild: "pkgname=yay-bin".to_string(),
+            install_script: None,
+            dep_report: AurDepReport::default(),
+        };
+        let approval = ReviewedApproval::confirm_explicitly();
+        assert!(build_reviewed_aur(&paths, &cfg, &preview, &approval).is_err());
+
+        let normal_cfg = Config::default();
+        assert!(ensure_packages_mutable(&normal_cfg).is_ok());
     }
 }

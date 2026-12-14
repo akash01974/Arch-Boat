@@ -1209,17 +1209,25 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
                 },
             );
             if let Err(err) = create_res {
-                let _ = remove_managed_container(
+                rollback_after_failed_create(
                     &cfg.container_name,
-                    Some(&cfg.container_name),
+                    &prev_name,
+                    info.running,
                     opts.is_test,
                 );
-                let _ = DockerCli::run_capture(&[
-                    "rename".to_string(),
-                    prev_name,
-                    cfg.container_name.clone(),
-                ]);
                 return Err(err);
+            }
+            let post_info = inspect_container(&cfg.container_name)?;
+            if let Err(reason) = verify_recreated_container_health(post_info.as_ref(), cfg) {
+                rollback_after_failed_create(
+                    &cfg.container_name,
+                    &prev_name,
+                    info.running,
+                    opts.is_test,
+                );
+                return Err(ArchBoatError::Environment(format!(
+                    "Post-rebuild health check failed ({reason}); rolled back to previous container"
+                )));
             }
             remove_managed_container(&prev_name, Some(&cfg.container_name), opts.is_test)?;
         } else {
@@ -1243,6 +1251,7 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
         return Ok(());
     }
 
+    crate::packages::ensure_packages_mutable(cfg)?;
     let _ = start(paths, cfg, &start_opts)?;
     DockerCli::run_capture(&[
         "exec".to_string(),
@@ -1397,7 +1406,7 @@ pub fn sandbox_snapshot_list(cfg: &Config, is_test: bool) -> Result<Vec<SandboxS
             }
         })
         .collect();
-    out.sort_by(|a, b| b.created_at_epoch.cmp(&a.created_at_epoch));
+    out.sort_by_key(|a| std::cmp::Reverse(a.created_at_epoch));
     Ok(out)
 }
 
@@ -1431,6 +1440,46 @@ pub fn sandbox_snapshot_restore(
     Ok(())
 }
 
+pub(crate) fn verify_recreated_container_health(
+    info: Option<&ContainerInspectInfo>,
+    cfg: &Config,
+) -> std::result::Result<(), String> {
+    let Some(c) = info else {
+        return Err("recreated container missing after create".to_string());
+    };
+    if !c.running {
+        return Err(format!("recreated container is not running (status: {})", c.status));
+    }
+    if cfg.desktop.enabled {
+        let has_desktop_mount = c
+            .security
+            .mounts
+            .iter()
+            .any(|m| m.destination == "/tmp/runtime/desktop");
+        if !has_desktop_mount {
+            return Err("recreated container is missing /tmp/runtime/desktop mount".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn rollback_after_failed_create(
+    container_name: &str,
+    prev_name: &str,
+    was_running: bool,
+    is_test: bool,
+) {
+    let _ = remove_managed_container(container_name, Some(container_name), is_test);
+    let _ = DockerCli::run_capture(&[
+        "rename".to_string(),
+        prev_name.to_string(),
+        container_name.to_string(),
+    ]);
+    if was_running {
+        let _ = DockerCli::run_capture(&["start".to_string(), container_name.to_string()]);
+    }
+}
+
 fn recreate_with_rollback(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
     if let Some(info) = inspect_container(&cfg.container_name)? {
         assert_managed_labels(
@@ -1454,17 +1503,25 @@ fn recreate_with_rollback(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> 
             prev_name.clone(),
         ])?;
         if let Err(err) = create(paths, cfg, opts) {
-            let _ = remove_managed_container(
+            rollback_after_failed_create(
                 &cfg.container_name,
-                Some(&cfg.container_name),
+                &prev_name,
+                info.running,
                 opts.is_test,
             );
-            let _ = DockerCli::run_capture(&[
-                "rename".to_string(),
-                prev_name,
-                cfg.container_name.clone(),
-            ]);
             return Err(err);
+        }
+        let post_info = inspect_container(&cfg.container_name)?;
+        if let Err(reason) = verify_recreated_container_health(post_info.as_ref(), cfg) {
+            rollback_after_failed_create(
+                &cfg.container_name,
+                &prev_name,
+                info.running,
+                opts.is_test,
+            );
+            return Err(ArchBoatError::Environment(format!(
+                "Post-recreate health check failed ({reason}); rolled back to previous container"
+            )));
         }
         remove_managed_container(&prev_name, Some(&cfg.container_name), opts.is_test)?;
     } else {
@@ -1810,5 +1867,39 @@ mod tests {
             matches!(err, ArchBoatError::ConfirmationRequired(_, _))
                 || matches!(err, ArchBoatError::UnmanagedResource { .. })
         );
+    }
+
+    #[test]
+    fn test_verify_recreated_container_health_checks_running_and_desktop_mount() {
+        let cfg = Config::default();
+        assert!(verify_recreated_container_health(None, &cfg).is_err());
+
+        let mut info = ContainerInspectInfo {
+            id: "cid".to_string(),
+            name: "archboat".to_string(),
+            running: false,
+            status: "exited".to_string(),
+            image_id: "img".to_string(),
+            restart_policy: "no".to_string(),
+            labels: BTreeMap::new(),
+            security: crate::docker::ContainerSecurityInspect::default(),
+        };
+        assert!(verify_recreated_container_health(Some(&info), &cfg).is_err());
+
+        info.running = true;
+        info.status = "running".to_string();
+        assert!(verify_recreated_container_health(Some(&info), &cfg).is_ok());
+
+        let mut desktop_cfg = Config::default();
+        desktop_cfg.desktop.enabled = true;
+        assert!(verify_recreated_container_health(Some(&info), &desktop_cfg).is_err());
+
+        info.security.mounts.push(crate::docker::MountInspect {
+            mount_type: "bind".to_string(),
+            source: "/home/akash/.local/share/archboat/desktop".to_string(),
+            destination: "/tmp/runtime/desktop".to_string(),
+            rw: true,
+        });
+        assert!(verify_recreated_container_health(Some(&info), &desktop_cfg).is_ok());
     }
 }

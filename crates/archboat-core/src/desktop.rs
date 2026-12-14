@@ -236,7 +236,9 @@ fn strip_field_codes_from_token(tok: &str) -> Option<String> {
                     chars.next();
                     out.push('%');
                 }
-                Some(code) if matches!(code, 'u' | 'U' | 'f' | 'F' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm') => {
+                Some(
+                    'u' | 'U' | 'f' | 'F' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm',
+                ) => {
                     chars.next();
                     // If preceded immediately by `=` (e.g. `--flag=%U`), trim that `=`.
                     if out.ends_with('=') {

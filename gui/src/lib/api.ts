@@ -86,6 +86,12 @@ export interface SandboxSnapshotInfo {
   created_at_epoch: number;
 }
 
+export interface DesktopConfig {
+  enabled: boolean;
+  resolution: string;
+  use_prime: boolean;
+}
+
 export interface Config {
   container_name: string;
   image_name: string;
@@ -102,6 +108,7 @@ export interface Config {
   unexported_apps: string[];
   mode: OperatingMode;
   sandbox: SandboxConfig;
+  desktop: DesktopConfig;
 }
 
 export interface DesktopEntry {

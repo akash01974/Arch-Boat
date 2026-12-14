@@ -52,11 +52,12 @@ archboat logs --lines 50
 
 ArchBoat supports two operating modes:
 - **Normal Mode (default):** Persistent container, optional `shared_folders`, standard Docker capabilities, bridge networking.
-- **Hardened Mode:** Designed for rough use, testing untrusted scripts/packages, and disposable resets:
+- **Hardened Mode:** Designed for rough use, running already-installed untrusted apps/scripts, and disposable resets:
   - Explicit non-root `--user <uid>:<gid>`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, Docker seccomp (`builtin`), and AppArmor when supported by the host kernel.
   - Host filesystem inaccessible (`shared_folders` disabled; `docker.sock` and host home never mounted).
   - Read-only root filesystem (`--read-only`) by default with writable `tmpfs` (`/tmp`, `/var/tmp`, `/run`, `/tmp/runtime`) and persistent `/home/dev`.
   - Configurable resource limits (`--memory 4g`, `--cpus 2`, `--pids-limit 256` by default) and network isolation (`--network none` by default).
+  - Package/AUR/desktop installation and in-place `pacman` updates are blocked in Hardened Mode because of `--read-only` and `no-new-privileges`; install packages or the desktop in Normal/Isolated mode first (or snapshot), then switch to Hardened Mode.
   - Preserves Wayland, XWayland (without `xhost +`), PipeWire audio, Intel GPU, and NVIDIA `prime` offload.
 
 ```bash
@@ -77,7 +78,7 @@ archboat sandbox disable           # returns to Normal Mode
 
 - **Architecture:** Runs TigerVNC (`Xvnc :99`) + `dbus-run-session startxfce4` inside the container over a private Unix domain socket (`/tmp/runtime/desktop/vnc.sock`, permissions `0600` inside a `0700` host directory) bridged through a Tauri 2 IPC `Channel` to `@novnc/novnc` in `archboat-gui`—with zero host TCP/VNC ports exposed.
 - **Modularity & Manifest:** Desktop packages (`tigervnc`, `xfce4-session`, `xfwm4`, `xfce4-panel`, `xfdesktop`, `xfce4-settings`, `xfce4-terminal`, `thunar`, `noto-fonts`, `xclip`, `xorg-xrandr`, `socat`, `dbus`, `adwaita-icon-theme`) are tracked separately in `~/.config/archboat/desktop-packages.toml` so base container installs remain minimal and desktop mode can be installed, restored, or uninstalled independently.
-- **GPU, Audio & Hardened Mode:** Uses Intel GPU by default with optional NVIDIA `prime` offload (`/usr/local/bin/prime`), and routes PipeWire audio via `PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native`. Fully compatible with Hardened Mode (`--cap-drop ALL`, `--read-only`, `--network none`) because `Xvnc` and `vnc.sock` live in writable `/tmp/runtime/desktop` and communicate over Unix sockets without network access.
+- **GPU, Audio & Hardened Mode:** Uses Intel GPU by default with optional NVIDIA `prime` offload (`/usr/local/bin/prime`), and routes PipeWire audio via `PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native`. Once installed in Normal/Isolated mode (or baked into a snapshot), the desktop runtime works in Hardened Mode (`--cap-drop ALL`, `--read-only`, `--network none`) because `Xvnc` and `vnc.sock` live in writable `/tmp/runtime/desktop` and communicate over Unix sockets without network access.
 
 ```bash
 archboat desktop install              # install XFCE4 + TigerVNC and write desktop-packages.toml

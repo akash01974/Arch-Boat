@@ -902,9 +902,10 @@ pub fn inspect_container(name: &str) -> Result<Option<ContainerInspectInfo>> {
     }))
 }
 
-pub fn inspect_image(
-    image_ref: &str,
-) -> Result<Option<(String, BTreeMap<String, String>, usize)>> {
+/// Summary returned by [`inspect_image`]: `(image_id, labels, layer_count)`.
+pub type ImageInspectTuple = (String, BTreeMap<String, String>, usize);
+
+pub fn inspect_image(image_ref: &str) -> Result<Option<ImageInspectTuple>> {
     let Some(json) = docker_inspect_json(ResourceKind::Image, image_ref)? else {
         return Ok(None);
     };
@@ -1378,8 +1379,10 @@ mod tests {
 
     #[test]
     fn test_run_args_hardened_mode_isolation_and_limits() {
-        let mut cfg = Config::default();
-        cfg.mode = OperatingMode::Hardened;
+        let cfg = Config {
+            mode: OperatingMode::Hardened,
+            ..Default::default()
+        };
         let sess = sample_session();
         let folder = ValidatedFolder {
             host_path: PathBuf::from("/home/akash/Projects"),
@@ -1387,7 +1390,15 @@ mod tests {
             read_only: false,
             sensitive_warning: None,
         };
-        let hash = compute_config_hash(&cfg, GpuMode::Nvidia, &[983, 987], true, true, true, &[folder.clone()]);
+        let hash = compute_config_hash(
+            &cfg,
+            GpuMode::Nvidia,
+            &[983, 987],
+            true,
+            true,
+            true,
+            std::slice::from_ref(&folder),
+        );
         let spec = RunSpec {
             config: &cfg,
             image_ref: "archboat:latest",

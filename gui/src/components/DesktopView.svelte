@@ -20,6 +20,8 @@
     onerror: ((ev: Event) => void) | null = null;
 
     private sendQueue: Promise<void> = Promise.resolve();
+    // Set by cleanupRfb so a deliberate teardown can skip the backend disconnect IPC.
+    notifyBackend = true;
 
     open() {
       if (this.readyState === WebSocket.CONNECTING) {
@@ -68,7 +70,9 @@
     close() {
       if (this.readyState === WebSocket.CLOSED) return;
       this.readyState = WebSocket.CLOSED;
-      void api.desktopDisconnect().catch(() => {});
+      if (this.notifyBackend) {
+        void api.desktopDisconnect().catch(() => {});
+      }
       this.onclose?.(new CloseEvent('close', { wasClean: true }));
     }
   }
@@ -97,6 +101,9 @@
   let resizeObserver: ResizeObserver | null = null;
   let resizeTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Monotonic guard: a newer connect/disconnect invalidates in-flight connectDisplay runs.
+  let connectSeq = 0;
+
   async function refreshStatus() {
     try {
       const s = await api.desktopStatus();
@@ -108,7 +115,10 @@
     }
   }
 
-  function cleanupRfb() {
+  function cleanupRfb(skipBackendDisconnect = false) {
+    if (transport) {
+      transport.notifyBackend = !skipBackendDisconnect;
+    }
     if (rfb) {
       try {
         rfb.disconnect();
@@ -153,13 +163,19 @@
 
   async function connectDisplay() {
     if (!screenEl) return;
-    cleanupRfb();
+    const seq = ++connectSeq;
+    cleanupRfb(true);
     error = '';
     message = '';
     connecting = true;
 
     try {
+      // Fully tear down any previous backend bridge before starting a new one.
+      await api.desktopDisconnect().catch(() => {});
+      if (seq !== connectSeq) return;
+
       const s = await refreshStatus();
+      if (seq !== connectSeq) return;
       if (!s) {
         connecting = false;
         return;
@@ -172,7 +188,9 @@
       }
       if (!s.running) {
         await api.desktopStart();
+        if (seq !== connectSeq) return;
         await refreshStatus();
+        if (seq !== connectSeq) return;
       }
 
       const chan = new TauriChannelTransport();
@@ -216,15 +234,19 @@
 
       rfb = client;
       await api.desktopConnect((bytes) => chan.pushBytes(bytes));
+      if (seq !== connectSeq) return;
       chan.open();
     } catch (e) {
-      error = String(e);
-      cleanupRfb();
+      if (seq === connectSeq) {
+        error = String(e);
+        cleanupRfb();
+      }
     }
   }
 
   async function disconnectDisplay() {
-    cleanupRfb();
+    connectSeq++;
+    cleanupRfb(true);
     await api.desktopDisconnect().catch(() => {});
   }
 

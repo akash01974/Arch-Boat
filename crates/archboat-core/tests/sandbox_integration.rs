@@ -84,19 +84,21 @@ fn test_hardened_mode_isolation_gpu_audio_snapshots_and_reset() {
     };
 
     let pid = std::process::id();
-    let mut cfg = Config::default();
-    cfg.container_name = format!("archboat-it-sb-{pid}");
-    cfg.home_volume = format!("archboat-it-sb-home-{pid}");
-    cfg.image_name = "archboat:latest".to_string();
-    cfg.mode = OperatingMode::Hardened;
+    let mut cfg = Config {
+        container_name: format!("archboat-it-sb-{pid}"),
+        home_volume: format!("archboat-it-sb-home-{pid}"),
+        image_name: "archboat:latest".to_string(),
+        mode: OperatingMode::Hardened,
+        // Configure a shared folder to verify Hardened Mode refuses to mount it!
+        shared_folders: vec![SharedFolder {
+            host_path: host_share.clone(),
+            container_path: PathBuf::from("/home/dev/host_share"),
+            read_only: false,
+        }],
+        ..Default::default()
+    };
     cfg.sandbox.network = NetworkMode::Disabled;
     cfg.sandbox.read_only_rootfs = true;
-    // Configure a shared folder to verify Hardened Mode refuses to mount it!
-    cfg.shared_folders.push(SharedFolder {
-        host_path: host_share.clone(),
-        container_path: PathBuf::from("/home/dev/host_share"),
-        read_only: false,
-    });
 
     let _guard = SandboxTestCleanupGuard {
         paths: paths.clone(),
