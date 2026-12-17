@@ -137,3 +137,25 @@ docker images -q --filter 'label=archboat.managed=true' | xargs -r docker rmi
 # 5. If installed via pacman:
 # sudo pacman -Rns archboat
 ```
+
+## Writable isolation and networking
+
+Run `archboat sandbox isolate` to save the Isolated preset. Apply it with
+`archboat start --restart-if-stale` (closes running programs) or use
+`archboat create` for a new container. The writable layer supports sudo and
+pacman. Isolated mode skips shared folders, host display and audio sockets,
+and GPU devices. It keeps the configured Docker home volume and installed
+software across ordinary reconciliation. Use a separate container and volume
+for untrusted work. Switching back to Normal gives programs and dotfiles in
+that environment access to Normal mode integrations. Docker shares the host
+kernel. ArchBoat still writes its own configuration, logs and socket directories.
+
+Choose `archboat sandbox network disable` for offline use, `proxy` for
+filtered HTTP(S), or `enable` for the managed bridge. Apply the change as
+above. Bridge permits LAN access. The proxy uses Docker network none with
+a read-only socket mount, checks resolved addresses and rejects private and
+loopback destinations. It cannot distinguish a publicly addressed local
+service from an internet service. Tools must honor HTTP proxy settings.
+Keep the GUI open after starting the container or run `archboat sandbox proxy`
+in a terminal for ongoing desktop internet access. CLI package operations
+start the listener for their duration. Older images need socat or Python 3.

@@ -502,7 +502,9 @@ pub fn install_pacman(
     if cfg_mut.container_name != cfg.container_name {
         cfg_mut.container_name = cfg.container_name.clone();
     }
-    let _ = crate::desktop::sync_package_owned_apps(paths, &mut cfg_mut, pkgs, &archboat_bin);
+    if !cfg.mode.is_sandbox() {
+        let _ = crate::desktop::sync_package_owned_apps(paths, &mut cfg_mut, pkgs, &archboat_bin);
+    }
     let _ = append_log(
         &paths.logs_dir,
         "INFO",
@@ -525,7 +527,9 @@ pub fn remove_pacman(
     if cfg_mut.container_name != cfg.container_name {
         cfg_mut.container_name = cfg.container_name.clone();
     }
-    let _ = crate::desktop::cleanup_removed_exported_apps(paths, &mut cfg_mut);
+    if !cfg.mode.is_sandbox() {
+        let _ = crate::desktop::cleanup_removed_exported_apps(paths, &mut cfg_mut);
+    }
     let _ = append_log(
         &paths.logs_dir,
         "INFO",
@@ -712,12 +716,14 @@ pub fn build_reviewed_aur(
     if cfg_mut.container_name != cfg.container_name {
         cfg_mut.container_name = cfg.container_name.clone();
     }
+    if !cfg.mode.is_sandbox() {
     let _ = crate::desktop::sync_package_owned_apps(
         paths,
         &mut cfg_mut,
         std::slice::from_ref(&preview.pkgname),
         &archboat_bin,
     );
+    }
     let _ = append_log(
         &paths.logs_dir,
         "INFO",
@@ -729,6 +735,7 @@ pub fn build_reviewed_aur(
 /// Restore `pacman` packages from `packages.toml` automatically (`2A`), returning any `aur`
 /// packages that remain pending explicit `PKGBUILD` review.
 pub fn restore_pacman(paths: &Paths, cfg: &Config) -> Result<RestoreReport> {
+    ensure_packages_mutable(cfg)?;
     let manifest = PackagesManifest::load_or_default(&paths.packages_file)?;
     if !manifest.pacman.is_empty() {
         check_free_disk_gate(&docker_root_dir(), EST_PACKAGE_OP_BYTES)?;

@@ -58,8 +58,8 @@ export interface SharedFolder {
   read_only: boolean;
 }
 
-export type OperatingMode = 'normal' | 'hardened';
-export type NetworkMode = 'bridge' | 'disabled';
+export type OperatingMode = 'normal' | 'isolated' | 'hardened';
+export type NetworkMode = 'bridge' | 'proxy_only' | 'disabled';
 
 export interface SandboxConfig {
   network: NetworkMode;

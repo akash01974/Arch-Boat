@@ -10,6 +10,10 @@ use crate::{ArchBoatError, Result};
 pub enum OperatingMode {
     #[default]
     Normal,
+    /// Writable isolated sandbox: zero host folders mounted, strict resource/seccomp/AppArmor
+    /// caps, and full package/WM installability inside the container's own overlay & volume.
+    Isolated,
+    /// Maximum read-only lockdown (`--read-only`, `--cap-drop ALL`, `no-new-privileges`).
     Hardened,
 }
 
@@ -17,8 +21,14 @@ impl OperatingMode {
     pub fn as_str(self) -> &'static str {
         match self {
             OperatingMode::Normal => "normal",
+            OperatingMode::Isolated => "isolated",
             OperatingMode::Hardened => "hardened",
         }
+    }
+
+    /// Returns true for modes that isolate the host filesystem and apply sandbox limits.
+    pub fn is_sandbox(self) -> bool {
+        matches!(self, OperatingMode::Isolated | OperatingMode::Hardened)
     }
 }
 
@@ -28,6 +38,8 @@ impl OperatingMode {
 pub enum NetworkMode {
     #[default]
     Bridge,
+    /// Kernel `--network none` with a host Unix-socket HTTP/HTTPS proxy that blocks localhost & LAN.
+    ProxyOnly,
     Disabled,
 }
 
@@ -35,6 +47,7 @@ impl NetworkMode {
     pub fn as_str(self) -> &'static str {
         match self {
             NetworkMode::Bridge => "bridge",
+            NetworkMode::ProxyOnly => "proxy_only",
             NetworkMode::Disabled => "none",
         }
     }
@@ -79,6 +92,31 @@ impl Default for SandboxConfig {
             allow_x11: true,
             allow_audio: true,
             allow_gpu: true,
+        }
+    }
+}
+
+impl SandboxConfig {
+    /// Recommended sandbox preset for [`OperatingMode::Isolated`]: zero host Wayland/X11
+    /// passthrough by default, internet-only egress proxy, and writable overlay for installing
+    /// packages and window managers without touching the host.
+    pub fn isolated_default() -> Self {
+        Self {
+            network: NetworkMode::ProxyOnly,
+            read_only_rootfs: false,
+            pids_limit: 512,
+            memory_limit: "6g".to_string(),
+            cpus: Some(4.0),
+            storage_limit: None,
+            drop_all_caps: false,
+            add_caps: Vec::new(),
+            no_new_privileges: false,
+            seccomp_profile: "builtin".to_string(),
+            apparmor_profile: Some("docker-default".to_string()),
+            allow_wayland: false,
+            allow_x11: false,
+            allow_audio: false,
+            allow_gpu: false,
         }
     }
 }

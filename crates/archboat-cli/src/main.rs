@@ -179,6 +179,10 @@ enum AppAction {
 
 #[derive(Debug, Subcommand)]
 enum SandboxAction {
+    /// Enable writable private desktop and filtered proxy
+    Isolate,
+    /// Keep the filtered proxy active for a headless session
+    Proxy,
     /// Show current operating mode, security limits, and container security posture
     Status,
     /// Enable Hardened Rough-Use Mode (non-root, cap-drop ALL, nnp, pids/cpu/ram limits, no host mounts)
@@ -226,6 +230,7 @@ enum SnapshotAction {
 
 #[derive(Debug, Subcommand)]
 enum NetAction {
+    Proxy,
     Enable,
     Disable,
 }
@@ -811,7 +816,24 @@ fn handle_sandbox_action(paths: &Paths, cfg: &mut Config, action: SandboxAction)
             }
             ExitCode::SUCCESS
         }
+        SandboxAction::Proxy => {
+            if !cfg.mode.is_sandbox() || cfg.sandbox.network != NetworkMode::ProxyOnly {
+                eprintln!("Select sandbox network proxy first.");
+                return ExitCode::FAILURE;
+            }
+            if let Err(e) = lifecycle::start(paths,cfg,&Default::default()) { eprintln!("{e}"); return ExitCode::FAILURE; }
+            println!("Proxy active. Keep this terminal open.");
+            loop { std::thread::park(); }
+        }
+        SandboxAction::Isolate => {
+            cfg.mode = OperatingMode::Isolated;
+            cfg.sandbox = security::SandboxConfig::isolated_default();
+            if let Err(e) = cfg.save(&paths.config_file) { eprintln!("{e}"); return ExitCode::FAILURE; }
+            println!("Saved Isolated mode. Apply with archboat start --restart-if-stale.");
+            ExitCode::SUCCESS
+        }
         SandboxAction::Enable => {
+            if cfg.mode != OperatingMode::Hardened { cfg.sandbox = Default::default(); }
             cfg.mode = OperatingMode::Hardened;
             if let Err(e) = security::validate_sandbox_config(&cfg.sandbox) {
                 eprintln!("Error: {e}");
@@ -919,6 +941,7 @@ fn handle_sandbox_action(paths: &Paths, cfg: &mut Config, action: SandboxAction)
         },
         SandboxAction::Network { action } => {
             cfg.sandbox.network = match action {
+                NetAction::Proxy => NetworkMode::ProxyOnly,
                 NetAction::Enable => NetworkMode::Bridge,
                 NetAction::Disable => NetworkMode::Disabled,
             };

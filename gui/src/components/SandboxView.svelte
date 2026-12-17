@@ -54,15 +54,15 @@
     }
   }
 
-  async function toggleHardened() {
+  async function setMode(mode: Config['mode']) {
     if (!cfg) return;
-    cfg.mode = cfg.mode === 'hardened' ? 'normal' : 'hardened';
-    await applyModeAndSandbox();
-  }
-
-  async function toggleNetwork() {
-    if (!cfg) return;
-    cfg.sandbox.network = cfg.sandbox.network === 'disabled' ? 'bridge' : 'disabled';
+    cfg.mode = mode;
+    const locked = mode === 'hardened';
+    Object.assign(cfg.sandbox, {
+      network: locked ? 'disabled' : 'proxy_only', read_only_rootfs: locked,
+      drop_all_caps: locked, add_caps: [], no_new_privileges: locked,
+      allow_wayland: false, allow_x11: false, allow_audio: false, allow_gpu: false,
+    });
     await applyModeAndSandbox();
   }
 
@@ -150,12 +150,18 @@
         </span>
       </div>
       <div class="row">
-        <button class="primary" disabled={busy} onclick={toggleHardened}>
-          {cfg.mode === 'hardened' ? 'Disable Hardened Mode' : 'Enable Hardened Mode'}
-        </button>
-        <button disabled={busy} onclick={toggleNetwork}>
-          Network: {cfg.sandbox.network === 'disabled' ? 'Disabled (none)' : 'Bridge'}
-        </button>
+        <select aria-label="Operating mode" disabled={busy} value={cfg.mode} onchange={(e) => setMode(e.currentTarget.value as Config['mode'])}>
+          <option value="normal">Normal</option>
+          <option value="isolated">Isolated · writable</option>
+          <option value="hardened">Hardened</option>
+        </select>
+        {#if cfg.mode !== 'normal'}
+          <select aria-label="Sandbox network" disabled={busy} bind:value={cfg.sandbox.network} onchange={() => queueMicrotask(applyModeAndSandbox)}>
+            <option value="disabled">Offline</option>
+            <option value="proxy_only">Filtered HTTP / HTTPS</option>
+            <option value="bridge">Bridge · LAN accessible</option>
+          </select>
+        {/if}
         <button class="danger" disabled={busy} onclick={() => (showResetModal = true)}>
           Reset Environment
         </button>
@@ -184,7 +190,7 @@
     </div>
     <div class="row" style="margin-top: 10px;">
       <label class="row" style="gap: 6px;">
-        <input type="checkbox" bind:checked={cfg.sandbox.read_only_rootfs} />
+        <input type="checkbox" disabled={cfg.mode !== 'hardened'} bind:checked={cfg.sandbox.read_only_rootfs} />
         Read-only root filesystem (writable /tmp, /run, /home/dev)
       </label>
     </div>

@@ -10,6 +10,7 @@ pub mod logs;
 pub mod metrics;
 pub mod notify;
 pub mod packages;
+pub mod sandbox_proxy;
 pub mod security;
 pub mod session;
 

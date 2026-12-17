@@ -645,7 +645,7 @@ pub fn evaluate_container_security_checks(
         CheckStatus::Fail
     } else if !sec.user.trim().is_empty() {
         CheckStatus::Pass
-    } else if hardened {
+    } else if cfg.mode.is_sandbox() {
         CheckStatus::Warn
     } else {
         CheckStatus::Pass
@@ -813,7 +813,7 @@ pub fn evaluate_container_security_checks(
         name: "Host Home Directory Isolation".to_string(),
         status: if host_home_mounts.is_empty() {
             CheckStatus::Pass
-        } else if hardened {
+        } else if cfg.mode.is_sandbox() {
             CheckStatus::Fail
         } else {
             CheckStatus::Warn
@@ -853,7 +853,7 @@ pub fn evaluate_container_security_checks(
     let has_mem = sec.memory > 0;
     let has_pids = sec.pids_limit.is_some_and(|p| p > 0);
     let has_cpu = sec.nano_cpus > 0;
-    let limits_status = if hardened {
+    let limits_status = if cfg.mode.is_sandbox() {
         if has_mem && has_pids {
             CheckStatus::Pass
         } else {
@@ -893,14 +893,15 @@ pub fn evaluate_container_security_checks(
     });
 
     // 10. Network restrictions
-    let expected_net = if hardened {
+    let expected_net = if cfg.mode.is_sandbox() {
         cfg.sandbox.network
     } else {
         NetworkMode::Bridge
     };
     let actual_none = sec.network_mode == "none";
     let net_matches = match expected_net {
-        NetworkMode::Disabled => actual_none,
+        NetworkMode::Disabled | NetworkMode::ProxyOnly => actual_none,
+        NetworkMode::Bridge if cfg.mode.is_sandbox() => sec.network_mode == "archboat-sandbox",
         NetworkMode::Bridge => !actual_none,
     };
     out.push(CheckResult {

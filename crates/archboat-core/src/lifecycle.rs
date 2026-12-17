@@ -611,6 +611,7 @@ impl<'a> ReconcileBackend for DockerReconcileBackend<'a> {
         )?;
         DockerCli::run_capture(&args)?;
 
+        initialize_runtime(self.cfg, self.require_test_role)?;
         let created = inspect_container(&self.cfg.container_name)?
             .ok_or_else(|| ArchBoatError::Environment("recreated container disappeared".to_string()))?;
         if !created.running {
@@ -645,6 +646,7 @@ impl<'a> DockerReconcileBackend<'a> {
 }
 
 fn validate_all_shared_folders(cfg: &Config) -> Result<Vec<ValidatedFolder>> {
+    if cfg.mode.is_sandbox() { return Ok(Vec::new()); }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
@@ -727,6 +729,7 @@ pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
         build_base_image(cfg, base_role, opts.is_test && opts.minimal_test_image)?;
     }
 
+    prepare_network(paths,cfg)?;
     ensure_managed_volume(cfg, vol_role)?;
 
     let session = resolve_session(opts.session_override.as_ref());
@@ -787,6 +790,7 @@ pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
         probe_host_security_support(),
     )?;
     DockerCli::run_capture(&run_args)?;
+    initialize_runtime(cfg,opts.minimal_test_image)?;
 
     save_runtime_mount_state(paths, &cfg.container_name, &capture_runtime_mount_state(&session))?;
     if !opts.minimal_test_image {
@@ -873,6 +877,7 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
         session.pulse_socket_exists,
         &validated_folders,
     );
+    prepare_network(paths,cfg)?;
     let drift = needs_reconciliation(&info, &desired_hash);
 
     if info.running {
@@ -909,6 +914,7 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
             }
         }
         if !drift && !opts.force_fail_recreate_for_test {
+            initialize_runtime(cfg,opts.is_test)?;
             return Ok(session);
         }
     }
@@ -1000,6 +1006,7 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
     }
 
     save_runtime_mount_state(paths, &cfg.container_name, &capture_runtime_mount_state(&session))?;
+    initialize_runtime(cfg,opts.is_test)?;
     Ok(session)
 }
 
@@ -1581,6 +1588,48 @@ pub fn delete_managed_snapshot(
 #[allow(dead_code)]
 fn _unused_btreemap(_m: BTreeMap<String, String>) {}
 
+fn prepare_network(paths: &Paths, cfg: &Config) -> Result<()> {
+    use crate::security::NetworkMode;
+    if !cfg.mode.is_sandbox() { return Ok(()); }
+    match cfg.sandbox.network {
+        NetworkMode::Disabled => Ok(()),
+        NetworkMode::Bridge => {
+            let name = "archboat-sandbox";
+            let inspect = || DockerCli::run_capture(&["network".into(),"inspect".into(),name.into()]);
+            if inspect().is_err() {
+                DockerCli::run_capture(&["network".into(),"create".into(),"--driver".into(),"bridge".into(),"--label".into(),format!("{LABEL_MANAGED}=true"),"--opt".into(),"com.docker.network.bridge.enable_icc=false".into(),name.into()])?;
+            }
+            let networks: serde_json::Value = serde_json::from_str(&inspect()?).map_err(|e| ArchBoatError::Environment(e.to_string()))?;
+            let net = &networks[0];
+            if net["Driver"] != "bridge" || net["Labels"][LABEL_MANAGED] != "true" || net["Options"]["com.docker.network.bridge.enable_icc"] != "false" {
+                return Err(ArchBoatError::Environment("archboat-sandbox exists with incompatible settings or ownership".into()));
+            }
+            Ok(())
+        }
+        NetworkMode::ProxyOnly => crate::sandbox_proxy::ensure_running(&paths.data_dir.join("proxy")),
+    }
+}
+
+fn initialize_runtime(cfg: &Config, minimal: bool) -> Result<()> {
+    if minimal {return Ok(());}
+    if cfg.mode != crate::security::OperatingMode::Hardened {
+        DockerCli::run_capture(&["exec".into(),"-u".into(),"0".into(),cfg.container_name.clone(),"sh".into(),"-ec".into(),
+            "if ! test -s /etc/machine-id; then tr -d '-' </proc/sys/kernel/random/uuid > /etc/machine-id; fi".into()])?;
+    }
+    if cfg.mode.is_sandbox() && cfg.sandbox.network == crate::security::NetworkMode::ProxyOnly {
+        DockerCli::run_capture(&["exec".into(),cfg.container_name.clone(),"sh".into(),"-ec".into(),
+            "command -v socat >/dev/null || command -v python3 >/dev/null || { echo 'Proxy requires socat. Install socat using Bridge or rebuild the base image.' >&2; exit 1; }".into()])?;
+        if cfg.mode == crate::security::OperatingMode::Isolated {
+            DockerCli::run_capture(&["exec".into(),"-u".into(),"0".into(),cfg.container_name.clone(),"sh".into(),"-ec".into(),
+                r#"printf '%s\n' 'Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"' > /etc/sudoers.d/archboat-proxy && chmod 0440 /etc/sudoers.d/archboat-proxy"#.into()])?;
+        }
+        let mut args = vec!["exec".into(),"-d".into(),cfg.container_name.clone()];
+        args.extend(crate::sandbox_proxy::build_container_proxy_forwarder_cmd());
+        DockerCli::run_capture(&args)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1903,3 +1952,4 @@ mod tests {
         assert!(verify_recreated_container_health(Some(&info), &desktop_cfg).is_ok());
     }
 }
+

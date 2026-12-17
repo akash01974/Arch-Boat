@@ -183,7 +183,7 @@ RUN printf '%s\n' \
     'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch' \
     > /etc/pacman.d/mirrorlist \
  && sed -i 's/^ParallelDownloads.*/ParallelDownloads = 3/' /etc/pacman.conf \
- && pacman -Syu --noconfirm --needed base-devel git sudo mesa vulkan-intel \
+ && pacman -Syu --noconfirm --needed base-devel git sudo socat dbus mesa vulkan-intel \
     intel-media-driver vulkan-icd-loader libpulse alsa-plugins alsa-utils \
     mesa-utils vulkan-tools noto-fonts xdg-utils \
  && pacman -Qq | sort > /etc/archboat-base-pkgs \
@@ -191,6 +191,7 @@ RUN printf '%s\n' \
 RUN (getent group $GID >/dev/null || groupadd -g $GID dev) \
  && (id -u $UID >/dev/null 2>&1 || useradd -m -u $UID -g $GID -s /bin/bash dev) \
  && echo 'dev ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/dev \
+ && echo 'Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"' >> /etc/sudoers.d/dev \
  && chmod 0440 /etc/sudoers.d/dev \
  && install -d -m 700 -o $UID -g $GID /tmp/runtime
 RUN printf '%s\n' '#!/bin/sh' \
@@ -246,12 +247,12 @@ pub fn compute_config_hash(
     validated_folders: &[ValidatedFolder],
 ) -> String {
     let mut hasher = Sha256::new();
-    let effective_cpus = if cfg.mode == OperatingMode::Hardened {
+    let effective_cpus = if cfg.mode.is_sandbox() {
         cfg.sandbox.cpus
     } else {
         cfg.cpus
     };
-    let effective_mem = if cfg.mode == OperatingMode::Hardened {
+    let effective_mem = if cfg.mode.is_sandbox() {
         cfg.sandbox.memory_limit.as_str()
     } else {
         cfg.memory_limit.as_str()
@@ -275,11 +276,11 @@ pub fn compute_config_hash(
         )
         .as_bytes(),
     );
-    if cfg.mode == OperatingMode::Hardened {
+    if cfg.mode.is_sandbox() {
         hasher.update(
             format!(
-                "mode=hardened;net={};ro={};pids={};drop={};caps={};nnp={};sec={};aa={};sto={};wl_a={};x11_a={};aud_a={};gpu_a={};",
-                cfg.sandbox.network.as_str(),
+                "mode={};net={};ro={};pids={};drop={};caps={};nnp={};sec={};aa={};sto={};wl_a={};x11_a={};aud_a={};gpu_a={};",
+                cfg.mode.as_str(), cfg.sandbox.network.as_str(),
                 cfg.sandbox.read_only_rootfs,
                 cfg.sandbox.pids_limit,
                 cfg.sandbox.drop_all_caps,
@@ -331,7 +332,8 @@ pub fn build_run_args_with_security(
     validate_identifier("image_ref", spec.image_ref)?;
     validate_identifier("shm_size", &spec.config.shm_size)?;
 
-    let hardened = spec.config.mode == OperatingMode::Hardened;
+    let hardened = spec.config.mode.is_sandbox();
+    let isolated = spec.config.mode == OperatingMode::Isolated;
     if hardened {
         validate_sandbox_config(&spec.config.sandbox)?;
     }
@@ -383,15 +385,15 @@ pub fn build_run_args_with_security(
         args.push(format!("{uid}:{gid}"));
         args.push("--pids-limit".to_string());
         args.push(sb.pids_limit.to_string());
-        if sb.drop_all_caps {
+        if !isolated && sb.drop_all_caps {
             args.push("--cap-drop".to_string());
             args.push("ALL".to_string());
         }
-        for cap in &sb.add_caps {
+        for cap in sb.add_caps.iter().filter(|_| !isolated) {
             args.push("--cap-add".to_string());
             args.push(cap.clone());
         }
-        if sb.no_new_privileges {
+        if !isolated && sb.no_new_privileges {
             args.push("--security-opt".to_string());
             args.push("no-new-privileges:true".to_string());
         }
@@ -405,9 +407,11 @@ pub fn build_run_args_with_security(
                 args.push(format!("apparmor={aa}"));
             }
         }
-        if sb.network == NetworkMode::Disabled {
-            args.push("--network".to_string());
-            args.push("none".to_string());
+        args.push("--network".into());
+        args.push(if sb.network == NetworkMode::Bridge { "archboat-sandbox" } else { "none" }.into());
+        if sb.network == NetworkMode::ProxyOnly {
+            let dir = spec.xauth_dir.with_file_name("proxy");
+            args.extend(["-v".into(), format!("{}:/tmp/runtime/proxy:ro", dir.display())]);
         }
         if let Some(storage) = &sb.storage_limit {
             if security_support.storage_opt_supported {
@@ -415,7 +419,7 @@ pub fn build_run_args_with_security(
                 args.push(format!("size={storage}"));
             }
         }
-        if sb.read_only_rootfs {
+        if !isolated && sb.read_only_rootfs {
             args.push("--read-only".to_string());
             for tmpfs_spec in [
                 "/tmp:rw,nosuid,nodev".to_string(),
@@ -429,10 +433,19 @@ pub fn build_run_args_with_security(
         }
     }
 
-    let allow_gpu = !hardened || spec.config.sandbox.allow_gpu;
-    let allow_wayland = !hardened || spec.config.sandbox.allow_wayland;
-    let allow_x11 = !hardened || spec.config.sandbox.allow_x11;
-    let allow_audio = !hardened || spec.config.sandbox.allow_audio;
+    if isolated || !hardened || !spec.config.sandbox.read_only_rootfs {
+        args.extend(["--tmpfs".into(), "/tmp:rw,nosuid,nodev,mode=1777".into(), "--tmpfs".into(), format!("/tmp/runtime:rw,nosuid,nodev,uid={uid},gid={gid},mode=0700")]);
+    }
+    // Explicitly clear inherited snapshot proxy settings when leaving proxy mode.
+    let proxy = hardened && spec.config.sandbox.network == NetworkMode::ProxyOnly;
+    for key in ["HTTP_PROXY","HTTPS_PROXY","http_proxy","https_proxy","NO_PROXY","no_proxy"] {
+        let value = if !proxy { "" } else if key.eq_ignore_ascii_case("no_proxy") { "localhost,127.0.0.1" } else { crate::sandbox_proxy::CONTAINER_PROXY_URL };
+        args.extend(["-e".into(),format!("{key}={value}")]);
+    }
+    let allow_gpu = !hardened || !isolated && spec.config.sandbox.allow_gpu;
+    let allow_wayland = !hardened || !isolated && spec.config.sandbox.allow_wayland;
+    let allow_x11 = !hardened || !isolated && spec.config.sandbox.allow_x11;
+    let allow_audio = !hardened || !isolated && spec.config.sandbox.allow_audio;
 
     if allow_gpu && spec.gpu_mode == GpuMode::Nvidia {
         args.push("--gpus".to_string());
@@ -1435,6 +1448,61 @@ mod tests {
         assert!(joined.contains("--gpus all"));
         assert!(joined.contains("WAYLAND_DISPLAY=wayland-0"));
         assert!(joined.contains("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native"));
+    }
+
+    #[test]
+    fn isolated_network_tiers_never_mount_host_session() {
+        for network in [NetworkMode::Disabled,NetworkMode::ProxyOnly,NetworkMode::Bridge] {
+        let cfg = Config {
+            sandbox: crate::security::SandboxConfig {network,..crate::security::SandboxConfig::isolated_default()},
+            mode: OperatingMode::Isolated,
+            ..Default::default()
+        };
+        let sess = sample_session();
+        let folder = ValidatedFolder {
+            host_path: PathBuf::from("/home/akash/Projects"),
+            container_path: PathBuf::from("/home/dev/Projects"),
+            read_only: false,
+            sensitive_warning: None,
+        };
+        let hash = compute_config_hash(
+            &cfg,
+            GpuMode::Nvidia,
+            &[983, 987],
+            true,
+            true,
+            true,
+            std::slice::from_ref(&folder),
+        );
+        let spec = RunSpec {
+            config: &cfg,
+            image_ref: "archboat:latest",
+            role: "runtime",
+            instance: "archboat",
+            gpu_mode: GpuMode::Nvidia,
+            commit_count: 0,
+            config_hash: &hash,
+            wayland_symlink: Some(Path::new("/home/akash/.local/share/archboat/wayland-sock")),
+            xauth_dir: Path::new("/home/akash/.local/share/archboat/x"),
+            desktop_dir: None,
+            session: &sess,
+            validated_folders: &[folder],
+            extra_env: &[],
+        };
+        let support = HostSecuritySupport {
+            seccomp_builtin: true,
+            apparmor_available: true,
+            storage_opt_supported: false,
+        };
+        let joined = build_run_args_with_security(&spec, "LEO", support).unwrap().join(" ");
+        for forbidden in ["--privileged","--read-only","--cap-add","--cap-drop","--gpus","--device","/home/akash/Projects","/tmp/.X11-unix","WAYLAND_DISPLAY=","PULSE_SERVER="] {
+            assert!(!joined.contains(forbidden),"{forbidden}");
+        }
+        assert!(joined.contains("--pids-limit 512"));
+        assert_eq!(joined.contains("--network none"), network != NetworkMode::Bridge);
+        assert_eq!(joined.contains("--network archboat-sandbox"), network == NetworkMode::Bridge);
+        assert_eq!(joined.contains(":/tmp/runtime/proxy:ro"), network == NetworkMode::ProxyOnly);
+        }
     }
 
     #[test]
