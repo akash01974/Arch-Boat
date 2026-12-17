@@ -264,7 +264,8 @@
       transport = chan;
 
       const client = new RFB(screenEl, chan, { shared: true });
-      client.showDotCursor = true;
+      // Hyprland already draws its pointer in the frame. A fallback dot would lead it.
+      client.showDotCursor = false;
       client.scaleViewport = selectedResolution !== 'native';
       client.resizeSession = false;
       client.focusOnClick = true;
