@@ -111,7 +111,13 @@
       cfg.desktop.custom_packages = customPackages.trim().split(/[,\s]+/);
     }
     await api.saveConfig(cfg);
+    if ((await api.getStatus()).needs_reconciliation) {
+      throw new Error('Desktop selection saved. Use Settings → Apply & Recreate to update device access, then install the desktop.');
+    }
     await api.desktopInstall();
+    if ((await api.getStatus()).needs_reconciliation) {
+      throw new Error('Desktop installed. Use Settings → Apply & Recreate to mount the private display socket before connecting.');
+    }
   }
 
   let screenEl: HTMLDivElement | null = null;
@@ -364,6 +370,7 @@
 
     const { desktop } = await api.getConfig();
     wm = desktop.wm;
+    usePrime = desktop.use_prime;
     renderNode = desktop.render_node;
     customPackages = desktop.custom_packages.join(' ');
     customCommand = JSON.stringify(desktop.custom_command);

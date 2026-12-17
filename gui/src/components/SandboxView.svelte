@@ -45,7 +45,7 @@
     message = '';
     try {
       await api.sandboxApplyConfig(cfg.mode, cfg.sandbox);
-      message = `Saved ${cfg.mode} mode settings. Recreate or reset the container to apply to runtime.`;
+      message = `Saved ${cfg.mode} mode settings. Use Settings → Apply & Recreate to update the container.`;
       await refresh();
     } catch (e) {
       error = String(e);
@@ -59,7 +59,7 @@
     cfg.mode = mode;
     const locked = mode === 'hardened';
     Object.assign(cfg.sandbox, {
-      network: locked ? 'disabled' : 'proxy_only', read_only_rootfs: locked,
+      network: locked ? 'disabled' : mode === 'isolated' ? 'proxy_only' : 'bridge', read_only_rootfs: locked,
       drop_all_caps: locked, add_caps: [], no_new_privileges: locked,
       allow_wayland: false, allow_x11: false, allow_audio: false, allow_gpu: false,
     });

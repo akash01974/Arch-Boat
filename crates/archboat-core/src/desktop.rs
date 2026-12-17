@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +75,354 @@ pub struct ContainerApp {
     pub entry: DesktopEntry,
     pub exported: bool,
     pub prime: bool,
+    #[serde(default)]
+    pub icon_data_url: Option<String>,
+    #[serde(default)]
+    pub launch_count: u64,
+    #[serde(default)]
+    pub last_used_epoch: u64,
+    #[serde(default)]
+    pub source: String,
+}
+
+/// A user-defined launcher shortcut stored in launcher-state.json (argv-only, no shell).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CustomApp {
+    pub id: String,
+    pub name: String,
+    pub exec_argv: Vec<String>,
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub prime: bool,
+    #[serde(default)]
+    pub launch_count: u64,
+    #[serde(default)]
+    pub last_used_epoch: u64,
+}
+
+/// Persistent launcher state kept outside config.toml.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LauncherState {
+    pub usage: BTreeMap<String, AppUsage>,
+    pub custom_apps: Vec<CustomApp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AppUsage {
+    #[serde(default)]
+    pub launch_count: u64,
+    #[serde(default)]
+    pub last_used_epoch: u64,
+}
+
+pub fn launcher_state_path(paths: &Paths) -> PathBuf {
+    paths.data_dir.join("launcher-state.json")
+}
+
+pub fn load_launcher_state(paths: &Paths) -> LauncherState {
+    fs::read_to_string(launcher_state_path(paths))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_launcher_state(paths: &Paths, state: &LauncherState) -> Result<()> {
+    if let Some(parent) = launcher_state_path(paths).parent() {
+        fs::create_dir_all(parent).map_err(|source| ArchBoatError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let body = serde_json::to_string_pretty(state)
+        .map_err(|e| ArchBoatError::Environment(e.to_string()))?;
+    fs::write(launcher_state_path(paths), body).map_err(|source| ArchBoatError::Io {
+        path: launcher_state_path(paths),
+        source,
+    })
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn record_app_launch(paths: &Paths, app_id: &str) -> Result<()> {
+    let clean = sanitize_app_id(app_id)?;
+    let mut state = load_launcher_state(paths);
+    let u = state.usage.entry(clean).or_default();
+    u.launch_count = u.launch_count.saturating_add(1);
+    u.last_used_epoch = now_epoch();
+    save_launcher_state(paths, &state)
+}
+
+fn usage_for(state: &LauncherState, app_id: &str) -> (u64, u64) {
+    state
+        .usage
+        .get(app_id)
+        .map(|u| (u.launch_count, u.last_used_epoch))
+        .unwrap_or((0, 0))
+}
+
+fn sort_apps_by_usage(apps: &mut [ContainerApp]) {
+    apps.sort_by(|a, b| {
+        b.launch_count
+            .cmp(&a.launch_count)
+            .then(b.last_used_epoch.cmp(&a.last_used_epoch))
+            .then(
+                a.entry
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.entry.name.to_lowercase()),
+            )
+            .then(a.app_id.cmp(&b.app_id))
+    });
+}
+
+fn source_for_path(path: &str) -> String {
+    if path.contains("/flatpak/") {
+        "flatpak".to_string()
+    } else if path.starts_with("/home/") {
+        "user".to_string()
+    } else if path.starts_with("/usr/local/") {
+        "local".to_string()
+    } else {
+        "system".to_string()
+    }
+}
+
+fn icon_data_url_for(bytes: &[u8], ext: IconExt) -> Option<String> {
+    let mime = match ext {
+        IconExt::Png => "image/png",
+        IconExt::Svg => "image/svg+xml",
+        IconExt::Xpm => return None, // shortcut: XPM not rendered in browser; falls back to initial
+    };
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+fn read_cached_icon_data_url(paths: &Paths, app_id: &str) -> Option<String> {
+    let clean = sanitize_app_id(app_id).ok()?;
+    for (ext, e) in [(IconExt::Png, "png"), (IconExt::Svg, "svg")] {
+        let p = paths.icons_dir.join(format!("{clean}.{e}"));
+        if let Ok(bytes) = fs::read(&p) {
+            if !bytes.is_empty() && bytes.len() <= MAX_ICON_BYTES {
+                return icon_data_url_for(&bytes, ext);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve uncached launcher icons with one container process per batch.
+fn fill_launcher_icons(paths: &Paths, cfg: &Config, apps: &mut [ContainerApp]) {
+    use base64::Engine as _;
+    const SCRIPT: &str = r#"
+for name do
+  icon=
+  case "$name" in
+    /*) icon=$name ;;
+    */*) ;;
+    ?*) for base in /home/dev/.local/share/icons/hicolor /usr/share/icons/hicolor /usr/share/pixmaps; do
+          for f in "$base"/{48x48,64x64,128x128,scalable}/apps/"$name".{png,svg} "$base/$name".{png,svg}; do
+            if test -f "$f"; then icon=$f; break 2; fi
+          done
+        done ;;
+  esac
+  path=$(realpath -e -- "$icon" 2>/dev/null)
+  case "$path" in
+    /usr/share/icons/*|/usr/share/pixmaps/*|/home/dev/.local/share/icons/*)
+      if test -f "$path" && test "$(stat -Lc %s -- "$path")" -le 262144; then
+        printf '%s\0' "$path"
+        head -c 262144 -- "$path" | base64 -w0
+        printf '\0'
+        continue
+      fi ;;
+  esac
+  printf '\0\0'
+done
+"#;
+    let missing: Vec<_> = apps
+        .iter_mut()
+        .filter(|a| a.icon_data_url.is_none() && a.entry.icon.is_some())
+        .collect();
+    for batch in missing.chunks(64) {
+        let mut args = vec![
+            "exec".into(),
+            cfg.container_name.clone(),
+            "bash".into(),
+            "-c".into(),
+            SCRIPT.into(),
+            "archboat".into(),
+        ];
+        args.extend(
+            batch
+                .iter()
+                .map(|a| a.entry.icon.clone().unwrap_or_default()),
+        );
+        let Ok(output) = DockerCli::run_capture(&args) else {
+            continue;
+        };
+        let mut fields = output.split('\0');
+        for app in batch {
+            let (Some(path), Some(data)) = (fields.next(), fields.next()) else {
+                break;
+            };
+            if data.is_empty() || data.len() > 350000 {
+                continue;
+            }
+            let Ok(ext) = validate_container_icon_candidate(path) else {
+                continue;
+            };
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+                continue;
+            };
+            let _ = write_icon_bytes_safely(&paths.icons_dir, &app.app_id, ext, &bytes);
+        }
+    }
+    for app in missing {
+        app.icon_data_url = read_cached_icon_data_url(paths, &app.app_id);
+    }
+}
+
+pub fn validate_custom_app(app: &CustomApp) -> Result<()> {
+    let _ = sanitize_app_id(&app.id)?;
+    if app.name.trim().is_empty() {
+        return Err(invalid_desktop("custom app name cannot be empty"));
+    }
+    validate_desktop_field("Name", &app.name)?;
+    if app.exec_argv.is_empty() {
+        return Err(invalid_desktop("custom app exec_argv cannot be empty"));
+    }
+    for (i, arg) in app.exec_argv.iter().enumerate() {
+        if arg.is_empty() {
+            return Err(invalid_desktop(format!("exec_argv[{i}] cannot be empty")));
+        }
+        validate_desktop_field(&format!("exec_argv[{i}]"), arg)?;
+        if arg.starts_with('-') && i == 0 {
+            return Err(invalid_desktop("custom app program cannot start with a dash"));
+        }
+    }
+    let prog = &app.exec_argv[0];
+    if prog.contains('/') {
+        // allow absolute/relative path but no control chars already checked; reject .. segments
+        if prog.split('/').any(|s| s == "..") {
+            return Err(invalid_desktop(
+                "custom app program path cannot contain '..'",
+            ));
+        }
+    } else {
+        // bare command name: restrict to safe chars
+        let ok = prog
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-' | '@'));
+        if !ok {
+            return Err(invalid_desktop("custom app program has unsafe characters"));
+        }
+    }
+    if let Some(icon) = &app.icon {
+        validate_desktop_field("Icon", icon)?;
+    }
+    Ok(())
+}
+
+pub fn upsert_custom_app(paths: &Paths, mut app: CustomApp) -> Result<CustomApp> {
+    // normalize id
+    app.id = sanitize_app_id(&app.id)?;
+    // ensure name/id non-confusing
+    if app.id.trim().is_empty() {
+        return Err(invalid_desktop("custom app id cannot be empty"));
+    }
+    validate_custom_app(&app)?;
+    let mut state = load_launcher_state(paths);
+    if let Some(existing) = state.custom_apps.iter_mut().find(|a| a.id == app.id) {
+        // preserve usage counters
+        app.launch_count = existing.launch_count;
+        app.last_used_epoch = existing.last_used_epoch;
+        *existing = app.clone();
+    } else {
+        state.custom_apps.push(app.clone());
+    }
+    save_launcher_state(paths, &state)?;
+    Ok(app)
+}
+
+pub fn remove_custom_app(paths: &Paths, app_id: &str) -> Result<bool> {
+    let clean = sanitize_app_id(app_id)?;
+    let mut state = load_launcher_state(paths);
+    let before = state.custom_apps.len();
+    state.custom_apps.retain(|a| a.id != clean);
+    let removed = state.custom_apps.len() != before;
+    if removed {
+        save_launcher_state(paths, &state)?;
+    }
+    Ok(removed)
+}
+
+pub fn list_custom_apps(paths: &Paths) -> Vec<CustomApp> {
+    let mut state = load_launcher_state(paths);
+    // keep usage in sync with usage map
+    for app in &mut state.custom_apps {
+        let (c, t) = state
+            .usage
+            .get(&app.id)
+            .map(|u| (u.launch_count, u.last_used_epoch))
+            .unwrap_or_default();
+        if c > app.launch_count {
+            app.launch_count = c;
+        }
+        if t > app.last_used_epoch {
+            app.last_used_epoch = t;
+        }
+    }
+    state.custom_apps.sort_by(|a, b| {
+        b.launch_count
+            .cmp(&a.launch_count)
+            .then(b.last_used_epoch.cmp(&a.last_used_epoch))
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    state.custom_apps
+}
+
+pub fn launch_custom_app(
+    paths: &Paths,
+    cfg: &Config,
+    app_id: &str,
+    prime_override: bool,
+    extra_args: &[String],
+    start_opts: &StartOptions,
+) -> Result<()> {
+    let clean = sanitize_app_id(app_id)?;
+    let state = load_launcher_state(paths);
+    let app = state
+        .custom_apps
+        .iter()
+        .find(|a| a.id == clean)
+        .cloned()
+        .ok_or_else(|| ArchBoatError::Environment(format!("Custom app '{clean}' not found")))?;
+    validate_custom_app(&app)?;
+    let res: Result<()> = (|| {
+        let _ = crate::lifecycle::start(paths, cfg, start_opts)?;
+        let mut cmd = app.exec_argv.clone();
+        cmd.extend(extra_args.iter().cloned());
+        let use_prime = prime_override || app.prime;
+        let code = exec_in_container(paths, cfg, use_prime, true, start_opts, &cmd)?;
+        if code != 0 {
+            return Err(ArchBoatError::Environment(format!(
+                "container exec exited with status {code}"
+            )));
+        }
+        Ok(())
+    })();
+    if res.is_ok() {
+        let _ = record_app_launch(paths, &clean);
+    } else if let Err(ref err) = res {
+        notify_launch_failure(&paths.logs_dir, &clean, &err.to_string());
+    }
+    res
 }
 
 fn invalid_desktop(reason: impl Into<String>) -> ArchBoatError {
@@ -362,7 +711,9 @@ pub fn render_host_desktop_entry(
         out.push_str(&format!("Icon={icon_str}\n"));
     }
     let prime_flag = if prime { " --prime" } else { "" };
-    out.push_str(&format!("Exec={bin_str} launch {clean_id}{prime_flag} %U\n"));
+    out.push_str(&format!(
+        "Exec={bin_str} launch {clean_id}{prime_flag} %U\n"
+    ));
     if let Some(cats) = &entry.categories {
         out.push_str(&format!("Categories={cats}\n"));
     }
@@ -508,7 +859,15 @@ done
 exit 1
 "#;
         let out = Command::new("docker")
-            .args(["exec", container, "sh", "-c", script, "archboat-icon", trimmed])
+            .args([
+                "exec",
+                container,
+                "sh",
+                "-c",
+                script,
+                "archboat-icon",
+                trimmed,
+            ])
             .output()
             .map_err(|e| ArchBoatError::DockerCommand {
                 command: "find-icon".to_string(),
@@ -559,7 +918,9 @@ exit 1
     if !bytes_out.status.success() {
         return Err(ArchBoatError::DockerCommand {
             command: "cat-icon".to_string(),
-            message: String::from_utf8_lossy(&bytes_out.stderr).trim().to_string(),
+            message: String::from_utf8_lossy(&bytes_out.stderr)
+                .trim()
+                .to_string(),
         });
     }
 
@@ -610,18 +971,30 @@ fn refresh_desktop_db(applications_dir: &Path) {
         .status();
 }
 
+const DESKTOP_DIRS: &[&str] = &[
+    "/usr/share/applications",
+    "/usr/local/share/applications",
+    "/home/dev/.local/share/applications",
+    "/var/lib/flatpak/exports/share/applications",
+    "/home/dev/.local/share/flatpak/exports/share/applications",
+];
+
 fn list_container_desktop_paths(container: &str) -> Result<Vec<String>> {
-    let script = r#"
-for d in /usr/share/applications /home/dev/.local/share/applications; do
-  [ -d "$d" ] && find "$d" -maxdepth 2 -type f -name '*.desktop' 2>/dev/null
+    // Broad discovery (incl user/flatpak) in one exec.
+    let dirs = DESKTOP_DIRS.join(" ");
+    let script = format!(
+        r#"
+for d in {dirs}; do
+  [ -d "$d" ] && find -L "$d" -maxdepth 2 -type f -name '*.desktop' 2>/dev/null
 done | sort -u
-"#;
+"#
+    );
     let out = DockerCli::run_capture(&[
         "exec".to_string(),
         container.to_string(),
         "sh".to_string(),
         "-c".to_string(),
-        script.to_string(),
+        script,
     ])?;
     Ok(out
         .lines()
@@ -631,15 +1004,94 @@ done | sort -u
         .collect())
 }
 
-fn read_container_desktop_file(container: &str, path: &str) -> Result<DesktopEntry> {
-    let content = DockerCli::run_capture(&[
+const BATCH_READ_DESKTOP_SCRIPT: &str = r#"
+for f in "$@"; do
+  if [ -f "$f" ]; then
+    printf '###PATH:%s\0' "$f"
+    cat -- "$f" 2>/dev/null || true
+    printf '\0###END###\0'
+  fi
+done
+"#;
+
+/// Batched read of desktop files in one docker exec. Paths are passed as argv (never interpolated).
+/// Records are NUL-delimited: ###PATH:<path>\0<content>\0###END###\0
+fn read_container_desktop_files_batched(
+    container: &str,
+    paths: &[String],
+) -> Vec<(String, String)> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut cmd: Vec<String> = vec![
         "exec".to_string(),
         container.to_string(),
-        "cat".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        BATCH_READ_DESKTOP_SCRIPT.to_string(),
         "--".to_string(),
-        path.to_string(),
-    ])?;
-    parse_desktop_entry(&content)
+    ];
+    cmd.extend(paths.iter().cloned());
+    let out = match DockerCli::run_capture(&cmd) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    parse_batched_desktop_output(&out)
+}
+
+fn parse_batched_desktop_output(out: &str) -> Vec<(String, String)> {
+    // Prefer NUL-delimited format: ###PATH:<path>\0<content>\0###END###\0
+    if out.contains('\0') {
+        let mut res: Vec<(String, String)> = Vec::new();
+        let parts: Vec<&str> = out.split('\0').collect();
+        let mut i = 0;
+        while i < parts.len() {
+            let part = parts[i];
+            if let Some(rest) = part.strip_prefix("###PATH:") {
+                let path = rest.trim().to_string();
+                let content = parts.get(i + 1).unwrap_or(&"").to_string();
+                if !path.is_empty() {
+                    res.push((path, content));
+                }
+                i += 3; // path, content, END marker
+                continue;
+            }
+            i += 1;
+        }
+        if !res.is_empty() {
+            return res;
+        }
+    }
+    // Legacy newline-delimited format (tolerant)
+    let mut res: Vec<(String, String)> = Vec::new();
+    if out.contains("###PATH:") {
+        let mut cur_path: Option<String> = None;
+        let mut buf = String::new();
+        for line in out.lines() {
+            if let Some(rest) = line.strip_prefix("###PATH:") {
+                if let Some(p) = cur_path.take() {
+                    res.push((p, std::mem::take(&mut buf)));
+                }
+                cur_path = Some(rest.trim().to_string());
+                buf.clear();
+            } else if line.trim() == "###END###" {
+                if let Some(p) = cur_path.take() {
+                    let content = buf.trim_end_matches('\n').to_string();
+                    res.push((p, content));
+                    buf.clear();
+                }
+            } else if cur_path.is_some() {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(line);
+            }
+        }
+        if let Some(p) = cur_path {
+            res.push((p, buf));
+        }
+    }
+    res
 }
 
 fn app_id_from_desktop_path(path: &str) -> Result<String> {
@@ -652,18 +1104,45 @@ fn app_id_from_desktop_path(path: &str) -> Result<String> {
 
 /// Discover GUI applications inside the running container.
 pub fn list_container_apps(paths: &Paths, cfg: &Config) -> Result<Vec<ContainerApp>> {
+    list_container_apps_inner(paths, cfg, true)
+}
+
+/// Core discovery. When `include_icons` is false, skip icon I/O (used by export/launch lookups).
+fn list_container_apps_inner(
+    paths: &Paths,
+    cfg: &Config,
+    include_icons: bool,
+) -> Result<Vec<ContainerApp>> {
     let desktop_paths = list_container_desktop_paths(&cfg.container_name)?;
+    let batched = read_container_desktop_files_batched(&cfg.container_name, &desktop_paths);
+    let state = load_launcher_state(paths);
     let mut apps = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
-    for path in desktop_paths {
+    let mut entries: Vec<(String, String)> = batched;
+    // Fallback: if batching yielded nothing but we did find paths (odd container), read per-file.
+    if entries.is_empty() && !desktop_paths.is_empty() {
+        for p in &desktop_paths {
+            if let Ok(content) = DockerCli::run_capture(&[
+                "exec".to_string(),
+                cfg.container_name.clone(),
+                "cat".to_string(),
+                "--".to_string(),
+                p.clone(),
+            ]) {
+                entries.push((p.clone(), content));
+            }
+        }
+    }
+
+    for (path, content) in entries {
         let Ok(app_id) = app_id_from_desktop_path(&path) else {
             continue;
         };
         if !seen_ids.insert(app_id.clone()) {
             continue;
         }
-        let Ok(entry) = read_container_desktop_file(&cfg.container_name, &path) else {
+        let Ok(entry) = parse_desktop_entry(&content) else {
             continue;
         };
         if entry.entry_type != "Application" || entry.no_display || entry.hidden {
@@ -674,24 +1153,36 @@ pub fn list_container_apps(paths: &Paths, cfg: &Config) -> Result<Vec<ContainerA
             .join(format!("archboat-{app_id}.desktop"))
             .exists();
         let prime = cfg.prime_apps.get(&app_id).copied().unwrap_or(false);
-        apps.push(ContainerApp {
+        let (launch_count, last_used_epoch) = usage_for(&state, &app_id);
+        let source = source_for_path(&path);
+        let mut app = ContainerApp {
             app_id,
             container_desktop_path: path,
             entry,
             exported,
             prime,
-        });
+            icon_data_url: None,
+            launch_count,
+            last_used_epoch,
+            source,
+        };
+        if include_icons {
+            // Only read host-cached icons during listing (no per-app docker exec).
+            // Icons get cached when an app is exported or when explicitly requested.
+            app.icon_data_url = read_cached_icon_data_url(paths, &app.app_id);
+        }
+        apps.push(app);
     }
+    if include_icons {
+        fill_launcher_icons(paths, cfg, &mut apps);
+    }
+    sort_apps_by_usage(&mut apps);
     Ok(apps)
 }
 
-fn find_container_app_by_id(
-    paths: &Paths,
-    cfg: &Config,
-    app_id: &str,
-) -> Result<ContainerApp> {
+fn find_container_app_by_id(paths: &Paths, cfg: &Config, app_id: &str) -> Result<ContainerApp> {
     let clean_id = sanitize_app_id(app_id)?;
-    let apps = list_container_apps(paths, cfg)?;
+    let apps = list_container_apps_inner(paths, cfg, false)?;
     apps.into_iter()
         .find(|a| a.app_id == clean_id)
         .ok_or_else(|| {
@@ -712,10 +1203,13 @@ pub fn export_app(
 ) -> Result<PathBuf> {
     let app = find_container_app_by_id(paths, cfg, app_id)?;
     let host_icon = match &app.entry.icon {
-        Some(icon_spec) => {
-            copy_icon_safely(&cfg.container_name, icon_spec, &paths.icons_dir, &app.app_id)
-                .unwrap_or(None)
-        }
+        Some(icon_spec) => copy_icon_safely(
+            &cfg.container_name,
+            icon_spec,
+            &paths.icons_dir,
+            &app.app_id,
+        )
+        .unwrap_or(None),
         None => None,
     };
 
@@ -768,7 +1262,8 @@ pub fn export_app(
 /// Unexport a managed app and record it in `cfg.unexported_apps` so package sync won't re-add it.
 pub fn unexport_app(paths: &Paths, cfg: &mut Config, app_id: &str) -> Result<bool> {
     let clean_id = sanitize_app_id(app_id)?;
-    let removed = remove_managed_host_desktop(&paths.applications_dir, &paths.icons_dir, &clean_id)?;
+    let removed =
+        remove_managed_host_desktop(&paths.applications_dir, &paths.icons_dir, &clean_id)?;
     if removed {
         refresh_desktop_db(&paths.applications_dir);
     }
@@ -791,7 +1286,13 @@ pub fn sync_package_owned_apps(
     if pkgs.is_empty() {
         return Ok(Vec::new());
     }
-    let mut cmd = vec!["exec".to_string(), cfg.container_name.clone(), "pacman".to_string(), "-Ql".to_string(), "--".to_string()];
+    let mut cmd = vec![
+        "exec".to_string(),
+        cfg.container_name.clone(),
+        "pacman".to_string(),
+        "-Ql".to_string(),
+        "--".to_string(),
+    ];
     cmd.extend(pkgs.iter().cloned());
     let out = DockerCli::run_capture(&cmd)?;
 
@@ -854,7 +1355,9 @@ pub fn cleanup_all_managed_host_desktops(paths: &Paths) -> Result<Vec<String>> {
     })? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue };
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
         if let Some(stem) = name_str
             .strip_prefix("archboat-")
             .and_then(|s| s.strip_suffix(".desktop"))
@@ -888,27 +1391,55 @@ pub fn launch_app(
 ) -> Result<()> {
     let res: Result<()> = (|| {
         let clean_id = sanitize_app_id(app_id)?;
+        // Keep exported desktop IDs ahead of custom shortcuts.
         let _ = crate::lifecycle::start(paths, cfg, start_opts)?;
-        let app = find_container_app_by_id(paths, cfg, &clean_id)?;
-        let spec = parse_exec_tokens(&app.entry.exec)?;
-        let use_prime = prime_override || app.prime;
-
-        let mut cmd = Vec::with_capacity(1 + spec.args.len() + extra_args.len());
-        cmd.push(spec.program);
-        cmd.extend(spec.args);
-        cmd.extend(extra_args.iter().cloned());
-
-        let code = exec_in_container(paths, cfg, use_prime, true, start_opts, &cmd)?;
-        if code != 0 {
-            return Err(ArchBoatError::Environment(format!(
-                "container exec exited with status {code}"
-            )));
+        let container = find_container_app_by_id(paths, cfg, &clean_id);
+        match container {
+            Ok(app) => {
+                let spec = parse_exec_tokens(&app.entry.exec)?;
+                let use_prime = prime_override || app.prime;
+                let mut cmd = Vec::with_capacity(1 + spec.args.len() + extra_args.len());
+                cmd.push(spec.program);
+                cmd.extend(spec.args);
+                cmd.extend(extra_args.iter().cloned());
+                let code = exec_in_container(paths, cfg, use_prime, true, start_opts, &cmd)?;
+                if code != 0 {
+                    return Err(ArchBoatError::Environment(format!(
+                        "container exec exited with status {code}"
+                    )));
+                }
+            }
+            Err(_) => {
+                // Fall back to custom shortcut (safe argv, no shell).
+                let state_app = load_launcher_state(paths)
+                    .custom_apps
+                    .into_iter()
+                    .find(|a| a.id == clean_id);
+                let Some(app) = state_app else {
+                    return Err(ArchBoatError::Environment(format!(
+                        "App '{clean_id}' not found in container '{}' or custom shortcuts",
+                        cfg.container_name
+                    )));
+                };
+                validate_custom_app(&app)?;
+                let mut cmd = app.exec_argv.clone();
+                cmd.extend(extra_args.iter().cloned());
+                let use_prime = prime_override || app.prime;
+                let code = exec_in_container(paths, cfg, use_prime, true, start_opts, &cmd)?;
+                if code != 0 {
+                    return Err(ArchBoatError::Environment(format!(
+                        "container exec exited with status {code}"
+                    )));
+                }
+            }
         }
         Ok(())
     })();
 
     if let Err(ref err) = res {
         notify_launch_failure(&paths.logs_dir, app_id, &err.to_string());
+    } else {
+        let _ = record_app_launch(paths, app_id);
     }
     res
 }
@@ -929,14 +1460,7 @@ mod tests {
 
         let too_long = "a".repeat(65);
         for bad in [
-            "",
-            "../evil",
-            "a/b",
-            ".hidden",
-            "-flag",
-            &too_long,
-            "my app",
-            "app;rm",
+            "", "../evil", "a/b", ".hidden", "-flag", &too_long, "my app", "app;rm",
         ] {
             assert!(sanitize_app_id(bad).is_err(), "expected '{bad}' to fail");
         }
@@ -953,7 +1477,8 @@ mod tests {
 
         let mut cases = Vec::new();
         for mut_fn in [
-            (|e: &mut DesktopEntry| e.name = "Bad\nExec=sh -c evil".to_string()) as fn(&mut DesktopEntry),
+            (|e: &mut DesktopEntry| e.name = "Bad\nExec=sh -c evil".to_string())
+                as fn(&mut DesktopEntry),
             |e| e.generic_name = Some("App\rName".to_string()),
             |e| e.comment = Some("Comment\0Nul".to_string()),
             |e| e.exec = "/bin/true\nIcon=bad".to_string(),
@@ -970,7 +1495,10 @@ mod tests {
         for entry in cases {
             assert!(validate_desktop_entry(&entry).is_err());
         }
-        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Bad\0\nExec=/bin/true\n").is_err());
+        assert!(parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Bad\0\nExec=/bin/true\n"
+        )
+        .is_err());
     }
 
     #[test]
@@ -1052,9 +1580,144 @@ mod tests {
         .unwrap();
 
         assert!(!remove_managed_host_desktop(&apps, &icons, "custom").unwrap());
-        assert!(unmanaged.exists(), "unmanaged desktop file must not be deleted");
+        assert!(
+            unmanaged.exists(),
+            "unmanaged desktop file must not be deleted"
+        );
 
         assert!(remove_managed_host_desktop(&apps, &icons, "feh").unwrap());
         assert!(!managed.exists(), "managed desktop file should be removed");
+    }
+
+    #[test]
+    fn test_parse_batched_desktop_output_splits_records() {
+        let out = "###PATH:/usr/share/applications/a.desktop\0[Desktop Entry]\nName=A\nExec=a\n\0###END###\0###PATH:/usr/share/applications/b.desktop\0[Desktop Entry]\nName=B\nExec=b\n\0###END###\0";
+        let recs = parse_batched_desktop_output(out);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].0, "/usr/share/applications/a.desktop");
+        assert!(recs[0].1.contains("Name=A"));
+        assert_eq!(recs[1].0, "/usr/share/applications/b.desktop");
+        assert!(recs[1].1.contains("Exec=b"));
+    }
+
+    #[test]
+    fn test_parse_batched_desktop_output_legacy_newline_format() {
+        let out = "###PATH:/usr/share/applications/a.desktop\n[Desktop Entry]\nName=A\nExec=a\n###END###\n";
+        let recs = parse_batched_desktop_output(out);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].0, "/usr/share/applications/a.desktop");
+    }
+
+    #[test]
+    fn test_custom_app_validation_allows_safe_argv_and_rejects_shelly_input() {
+        let ok = CustomApp {
+            id: "my-tool".into(),
+            name: "My Tool".into(),
+            exec_argv: vec!["/usr/bin/mytool".into(), "--flag".into(), "value".into()],
+            icon: None,
+            prime: false,
+            launch_count: 0,
+            last_used_epoch: 0,
+        };
+        assert!(validate_custom_app(&ok).is_ok());
+        let flag = CustomApp { exec_argv: vec!["--help".into()], ..ok.clone() };
+        assert!(validate_custom_app(&flag).is_err());
+
+        let bad_newline = CustomApp {
+            exec_argv: vec!["/usr/bin/tool".into(), "hi\nthere".into()],
+            ..ok.clone()
+        };
+        assert!(validate_custom_app(&bad_newline).is_err());
+
+        let bad_empty = CustomApp {
+            exec_argv: vec![],
+            ..ok.clone()
+        };
+        assert!(validate_custom_app(&bad_empty).is_err());
+
+        let bad_prog = CustomApp {
+            exec_argv: vec!["bad name;rm".into()],
+            ..ok.clone()
+        };
+        assert!(validate_custom_app(&bad_prog).is_err());
+
+        let bad_path = CustomApp {
+            exec_argv: vec!["/usr/../bin/tool".into()],
+            ..ok.clone()
+        };
+        assert!(validate_custom_app(&bad_path).is_err());
+    }
+
+    #[test]
+    fn test_source_for_path_detects_flatpak_and_user() {
+        assert_eq!(
+            source_for_path("/var/lib/flatpak/exports/share/applications/org.a.desktop"),
+            "flatpak"
+        );
+        assert_eq!(
+            source_for_path("/home/dev/.local/share/applications/a.desktop"),
+            "user"
+        );
+        assert_eq!(
+            source_for_path("/usr/share/applications/a.desktop"),
+            "system"
+        );
+    }
+
+    #[test]
+    fn test_usage_sort_orders_by_count_then_recency_then_name() {
+        let mut apps = vec![
+            ContainerApp {
+                app_id: "b".into(),
+                container_desktop_path: "/b.desktop".into(),
+                entry: DesktopEntry {
+                    entry_type: "Application".into(),
+                    name: "Beta".into(),
+                    exec: "b".into(),
+                    ..Default::default()
+                },
+                exported: false,
+                prime: false,
+                icon_data_url: None,
+                launch_count: 1,
+                last_used_epoch: 10,
+                source: "system".into(),
+            },
+            ContainerApp {
+                app_id: "a".into(),
+                container_desktop_path: "/a.desktop".into(),
+                entry: DesktopEntry {
+                    entry_type: "Application".into(),
+                    name: "Alpha".into(),
+                    exec: "a".into(),
+                    ..Default::default()
+                },
+                exported: false,
+                prime: false,
+                icon_data_url: None,
+                launch_count: 5,
+                last_used_epoch: 1,
+                source: "system".into(),
+            },
+            ContainerApp {
+                app_id: "c".into(),
+                container_desktop_path: "/c.desktop".into(),
+                entry: DesktopEntry {
+                    entry_type: "Application".into(),
+                    name: "Gamma".into(),
+                    exec: "c".into(),
+                    ..Default::default()
+                },
+                exported: false,
+                prime: false,
+                icon_data_url: None,
+                launch_count: 1,
+                last_used_epoch: 20,
+                source: "system".into(),
+            },
+        ];
+        sort_apps_by_usage(&mut apps);
+        let ids: Vec<_> = apps.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "c", "b"]);
     }
 }

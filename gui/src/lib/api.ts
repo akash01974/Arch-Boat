@@ -16,6 +16,12 @@ export interface DoctorReport {
   has_warnings: boolean;
 }
 
+export interface SetupProgress {
+  phase: string;
+  message: string;
+  percent: number;
+}
+
 export interface LifecycleStatus {
   container_exists: boolean;
   container_running: boolean;
@@ -136,6 +142,20 @@ export interface ContainerApp {
   entry: DesktopEntry;
   exported: boolean;
   prime: boolean;
+  icon_data_url?: string | null;
+  launch_count?: number;
+  last_used_epoch?: number;
+  source?: string;
+}
+
+export interface CustomApp {
+  id: string;
+  name: string;
+  exec_argv: string[];
+  icon?: string | null;
+  prime: boolean;
+  launch_count?: number;
+  last_used_epoch?: number;
 }
 
 export interface PacmanSearchEntry {
@@ -203,12 +223,28 @@ export const api = {
     action: 'create' | 'start' | 'stop' | 'update' | 'rebuild' | 'destroy' | 'enter',
     confirmName?: string,
   ) => invoke<string>('lifecycle_action', { action, confirmName: confirmName ?? null }),
+  setupCreate: (
+    memoryLimit: string,
+    cpus: number | null,
+    mode: OperatingMode,
+    onProgress: (p: SetupProgress) => void,
+  ) => {
+    const channel = new Channel<SetupProgress>();
+    channel.onmessage = onProgress;
+    return invoke<string>('setup_create', { memoryLimit, cpus, mode, onProgress: channel });
+  },
+  applyConfigAndRecreate: (cfg: Config, confirmSensitive: boolean, confirmName: string) =>
+    invoke<string>('apply_config_and_recreate', { cfg, confirmSensitive, confirmName }),
   listApps: () => invoke<ContainerApp[]>('list_apps'),
   launchApp: (appId: string, prime: boolean) => invoke<void>('launch_app', { appId, prime }),
   toggleAppExport: (appId: string, exported: boolean) =>
     invoke<boolean>('toggle_app_export', { appId, exported }),
   toggleAppPrime: (appId: string, prime: boolean) =>
     invoke<void>('toggle_app_prime', { appId, prime }),
+  listCustomApps: () => invoke<CustomApp[]>('list_custom_apps'),
+  upsertCustomApp: (app: CustomApp) => invoke<CustomApp>('upsert_custom_app', { app }),
+  removeCustomApp: (appId: string) => invoke<boolean>('remove_custom_app', { appId }),
+  launchCustomApp: (appId: string, prime: boolean) => invoke<void>('launch_custom_app', { appId, prime }),
   getPackagesManifest: () => invoke<PackagesManifest>('get_packages_manifest'),
   searchPackages: (query: string, aur: boolean) =>
     invoke<{ pacman: PacmanSearchEntry[]; aur: AurSearchEntry[] }>('search_packages', {

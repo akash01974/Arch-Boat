@@ -21,6 +21,14 @@ use archboat_core::packages::{
 };
 use archboat_core::security::{validate_sandbox_config, OperatingMode, SandboxConfig};
 use serde::Serialize;
+use tauri::ipc::Channel;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SetupProgress {
+    pub phase: String,
+    pub message: String,
+    pub percent: u8,
+}
 
 use crate::desktop_bridge::{self, DesktopBridgeState};
 
@@ -81,6 +89,134 @@ pub async fn get_metrics() -> Result<MetricsSnapshot, String> {
         let container = collect_container_metrics(&cfg.container_name).unwrap_or(None);
         let disk = collect_disk_metrics(&cfg);
         Ok(MetricsSnapshot { container, disk })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn setup_create(
+    memory_limit: String,
+    cpus: Option<f64>,
+    mode: OperatingMode,
+    on_progress: Channel<SetupProgress>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (paths, mut cfg) = load_paths_and_cfg()?;
+        let _ = on_progress.send(SetupProgress {
+            phase: "config".into(),
+            message: "Saving initial configuration...".into(),
+            percent: 10,
+        });
+        cfg.memory_limit = memory_limit.trim().to_string();
+        cfg.cpus = cpus.filter(|v| v.is_finite() && *v > 0.0);
+        cfg.mode = mode;
+        if mode.is_sandbox() {
+            let preset = if mode == OperatingMode::Isolated {
+                SandboxConfig::isolated_default()
+            } else {
+                SandboxConfig::default()
+            };
+            cfg.sandbox = SandboxConfig {
+                memory_limit: cfg.memory_limit.clone(),
+                cpus: cfg.cpus,
+                ..preset
+            };
+            validate_sandbox_config(&cfg.sandbox).map_err(|e| e.to_string())?;
+        }
+        cfg.save(&paths.config_file).map_err(|e| e.to_string())?;
+
+        let _ = on_progress.send(SetupProgress {
+            phase: "doctor".into(),
+            message: "Checking host environment...".into(),
+            percent: 25,
+        });
+        let report = run_checks(&paths);
+        let blocking = report.checks.iter().any(|c| {
+            c.status == archboat_core::doctor::CheckStatus::Fail
+                && !(mode == OperatingMode::Isolated && matches!(c.id.as_str(), "display" | "audio" | "gpu" | "graphical_session"))
+        });
+        if blocking {
+            return Err("Host checks have failures. Fix the failing items above, then retry.".to_string());
+        }
+
+        let _ = on_progress.send(SetupProgress {
+            phase: "create".into(),
+            message: "Building image and creating container (first run can take a few minutes)...".into(),
+            percent: 45,
+        });
+        let report_build = |message| {
+            let _ = on_progress.send(SetupProgress { phase: "build".into(), message, percent: 45 });
+        };
+        lifecycle::create_with_progress(&paths, &cfg, &CreateOptions::default(), Some(&report_build))
+            .map_err(|e| e.to_string())?;
+
+        let _ = on_progress.send(SetupProgress {
+            phase: "verify".into(),
+            message: "Verifying container status...".into(),
+            percent: 90,
+        });
+        let st = lifecycle::status(&paths, &cfg).map_err(|e| e.to_string())?;
+        if !st.container_exists {
+            return Err("Container creation finished but container was not found.".to_string());
+        }
+
+        let _ = on_progress.send(SetupProgress {
+            phase: "done".into(),
+            message: format!("Container '{}' is ready.", cfg.container_name),
+            percent: 100,
+        });
+        Ok(format!("Created container '{}'.", cfg.container_name))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn apply_config_and_recreate(
+    cfg: Config,
+    confirm_sensitive: bool,
+    confirm_name: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (paths, old) = load_paths_and_cfg()?;
+        if confirm_name.trim() != old.container_name {
+            return Err(format!(
+                "Type '{}' to confirm recreate.",
+                old.container_name
+            ));
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME is not set".to_string())?;
+        let docker_sock = std::path::Path::new("/var/run/docker.sock");
+        let mut sensitive: Vec<String> = Vec::new();
+        for folder in &cfg.shared_folders {
+            let v = validate_shared_folder(folder, &home, Some(docker_sock)).map_err(|e| e.to_string())?;
+            if let Some(w) = v.sensitive_warning {
+                sensitive.push(w);
+            }
+        }
+        if !sensitive.is_empty() && !confirm_sensitive {
+            return Err(format!(
+                "SENSITIVE_FOLDERS|{}",
+                sensitive.join(" || ")
+            ));
+        }
+        // keep identity fields stable
+        let mut next = cfg;
+        next.container_name = old.container_name.clone();
+        next.image_name = old.image_name.clone();
+        next.home_volume = old.home_volume.clone();
+        next.save(&paths.config_file).map_err(|e| e.to_string())?;
+
+        // Apply by restarting/reconciling (preserves rootfs via snapshot+rollback), not reset-to-base.
+        let opts = StartOptions { restart_if_stale: true, ..Default::default() };
+        lifecycle::start(&paths, &next, &opts).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "Applied config and recreated '{}' if needed (rootfs preserved via snapshot, /home/dev preserved).",
+            next.container_name
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -221,6 +357,50 @@ pub async fn toggle_app_prime(app_id: String, prime: bool) -> Result<(), String>
 }
 
 #[tauri::command]
+pub async fn list_custom_apps() -> Result<Vec<desktop::CustomApp>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (paths, _cfg) = load_paths_and_cfg()?;
+        Ok(desktop::list_custom_apps(&paths))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn upsert_custom_app(app: desktop::CustomApp) -> Result<desktop::CustomApp, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (paths, _cfg) = load_paths_and_cfg()?;
+        desktop::upsert_custom_app(&paths, app).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn remove_custom_app(app_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (paths, _cfg) = load_paths_and_cfg()?;
+        desktop::remove_custom_app(&paths, &app_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn launch_custom_app(app_id: String, prime: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (paths, cfg) = load_paths_and_cfg()?;
+        let opts = StartOptions {
+            headless_menu: true,
+            ..Default::default()
+        };
+        desktop::launch_custom_app(&paths, &cfg, &app_id, prime, &[], &opts).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn get_packages_manifest() -> Result<PackagesManifest, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let (paths, cfg) = load_paths_and_cfg()?;
@@ -326,13 +506,16 @@ pub async fn get_config() -> Result<Config, String> {
 #[tauri::command]
 pub async fn save_config(cfg: Config) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (paths, _old) = load_paths_and_cfg()?;
+        let (paths, old) = load_paths_and_cfg()?;
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| "HOME is not set".to_string())?;
         let docker_sock = std::path::Path::new("/var/run/docker.sock");
         for folder in &cfg.shared_folders {
-            validate_shared_folder(folder, &home, Some(docker_sock)).map_err(|e| e.to_string())?;
+            let validated = validate_shared_folder(folder, &home, Some(docker_sock)).map_err(|e| e.to_string())?;
+            if validated.sensitive_warning.is_some() && (!old.shared_folders.contains(folder) || old.mode != cfg.mode) {
+                return Err("Sensitive folder selected. Use Apply & Recreate to review and confirm access.".into());
+            }
         }
         cfg.save(&paths.config_file).map_err(|e| e.to_string())
     })

@@ -678,7 +678,7 @@ fn resolve_session(cfg: &Config, override_sess: Option<&HostSession>) -> HostSes
     session
 }
 
-fn build_base_image(cfg: &Config, base_role: &str, minimal_test: bool) -> Result<()> {
+fn build_base_image(cfg: &Config, base_role: &str, minimal_test: bool, progress: Option<&(dyn Fn(String) + Sync)>) -> Result<()> {
     check_free_disk_gate(&docker_root_dir(), EST_IMAGE_BUILD_BYTES)?;
     let (uid, gid) = current_uid_gid();
     let dockerfile = if minimal_test {
@@ -696,7 +696,7 @@ fn build_base_image(cfg: &Config, base_role: &str, minimal_test: bool) -> Result
         format!("GID={gid}"),
         "-".to_string(),
     ];
-    DockerCli::run_streaming_build(&args, &dockerfile)
+    DockerCli::run_streaming_build(&args, &dockerfile, progress)
 }
 
 fn ensure_managed_volume(cfg: &Config, vol_role: &str) -> Result<()> {
@@ -726,6 +726,15 @@ fn ensure_managed_volume(cfg: &Config, vol_role: &str) -> Result<()> {
 }
 
 pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
+    create_with_progress(paths, cfg, opts, None)
+}
+
+pub fn create_with_progress(
+    paths: &Paths,
+    cfg: &Config,
+    opts: &CreateOptions,
+    progress: Option<&(dyn Fn(String) + Sync)>,
+) -> Result<()> {
     ensure_no_unlabeled_collisions(cfg, true, true)?;
     if inspect_container(&cfg.container_name)?.is_some() {
         return Err(ArchBoatError::Environment(format!(
@@ -739,7 +748,7 @@ pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
     let vol_role = if opts.is_test { "test" } else { "home" };
 
     if opts.rebuild_image || inspect_image(&cfg.image_name)?.is_none() {
-        build_base_image(cfg, base_role, opts.is_test && opts.minimal_test_image)?;
+        build_base_image(cfg, base_role, opts.is_test && opts.minimal_test_image, progress)?;
     }
 
     prepare_network(paths,cfg)?;
@@ -1204,7 +1213,7 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
         check_free_disk_gate(&docker_root_dir(), EST_IMAGE_BUILD_BYTES)?;
         let base_role = if opts.is_test { "test-base" } else { "base" };
         let snap_role = if opts.is_test { "test-snapshot" } else { "snapshot" };
-        build_base_image(cfg, base_role, opts.is_test && opts.minimal_test_image)?;
+        build_base_image(cfg, base_role, opts.is_test && opts.minimal_test_image, None)?;
 
         if let Some(info) = inspect_container(&cfg.container_name)? {
             assert_managed_labels(

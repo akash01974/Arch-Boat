@@ -725,13 +725,19 @@ impl DockerCli {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
-    pub fn run_streaming_build(args: &[String], dockerfile: &str) -> Result<()> {
+    pub fn run_streaming_build(
+        args: &[String],
+        dockerfile: &str,
+        progress: Option<&(dyn Fn(String) + Sync)>,
+    ) -> Result<()> {
+        use std::io::{BufRead, BufReader};
+        let output = || if progress.is_some() { Stdio::piped() } else { Stdio::inherit() };
         Self::reject_prune(args)?;
         let mut child = Command::new("docker")
             .args(args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stdout(output())
+            .stderr(output())
             .spawn()
             .map_err(|source| ArchBoatError::Io {
                 path: PathBuf::from("docker"),
@@ -746,7 +752,25 @@ impl DockerCli {
                     source,
                 })?;
         }
-        let status = child.wait().map_err(|source| ArchBoatError::Io {
+        let status = std::thread::scope(|scope| {
+            if let Some(notify) = progress {
+                let drain = move |stream: Box<dyn std::io::Read + Send>| {
+                    for line in BufReader::new(stream).split(b'\n').map_while(std::result::Result::ok) {
+                        let text = String::from_utf8_lossy(&line);
+                        if !text.trim().is_empty() {
+                            notify(text.trim().chars().take(512).collect());
+                        }
+                    }
+                };
+                if let Some(stdout) = child.stdout.take() {
+                    scope.spawn(move || drain(Box::new(stdout)));
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    scope.spawn(move || drain(Box::new(stderr)));
+                }
+            }
+            child.wait()
+        }).map_err(|source| ArchBoatError::Io {
             path: PathBuf::from("docker"),
             source,
         })?;

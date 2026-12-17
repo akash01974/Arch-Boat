@@ -184,3 +184,17 @@ service from an internet service. Tools must honor HTTP proxy settings.
 Keep the GUI open after starting the container or run `archboat sandbox proxy`
 in a terminal for ongoing desktop internet access. CLI package operations
 start the listener for their duration. Older images need socat or Python 3.
+
+## Launcher and setup
+
+Applications scans system, local, user and Flatpak export directories in the
+container. Sort by usage or name. Add a shortcut for an executable without a
+desktop entry. Arguments are passed directly, so shell operators are literal.
+Usage and shortcuts are stored in the ArchBoat data directory in
+`launcher-state.json`. In Isolated mode, start the private desktop before
+launching a graphical app.
+
+Setup streams Docker build output. The progress bar shows setup stages.
+Saving settings does not interrupt a running session. Apply & Recreate
+uses a snapshot when a container needs rebuilding. Review sensitive folder
+warnings before enabling access.
