@@ -10,15 +10,19 @@
   import SandboxView from './components/SandboxView.svelte';
   import DesktopView from './components/DesktopView.svelte';
 
-  type Tab =
-    | 'dashboard'
-    | 'desktop'
-    | 'sandbox'
-    | 'apps'
-    | 'packages'
-    | 'logs'
-    | 'settings'
-    | 'setup';
+  import { LayoutDashboard, Monitor, Shield, LayoutGrid, Package, ScrollText, Settings, Stethoscope } from '@lucide/svelte';
+
+  const pages = [
+    ['dashboard', 'Dashboard', LayoutDashboard],
+    ['desktop', 'Desktop', Monitor],
+    ['sandbox', 'Sandbox', Shield],
+    ['apps', 'Applications', LayoutGrid],
+    ['packages', 'Packages', Package],
+    ['logs', 'Logs', ScrollText],
+    ['settings', 'Settings', Settings],
+    ['setup', 'Setup / Doctor', Stethoscope],
+  ] as const;
+  type Tab = (typeof pages)[number][0];
   let tab = $state<Tab>('dashboard');
   let desktopFullscreen = $state(false);
 
@@ -42,39 +46,20 @@
 
 <div class="layout" class:fullscreen-host={desktopFullscreen && tab === 'desktop'}>
   {#if !(desktopFullscreen && tab === 'desktop')}
-    <aside class="sidebar">
-      <div class="brand">
-        <h1>ArchBoat</h1>
-        <span>Arch Linux Container</span>
-      </div>
-      <button class="nav-btn" class:active={tab === 'dashboard'} onclick={() => (tab = 'dashboard')}>
-        Dashboard
-      </button>
-      <button class="nav-btn" class:active={tab === 'desktop'} onclick={() => (tab = 'desktop')}>
-        Desktop
-      </button>
-      <button class="nav-btn" class:active={tab === 'sandbox'} onclick={() => (tab = 'sandbox')}>
-        Sandbox
-      </button>
-      <button class="nav-btn" class:active={tab === 'apps'} onclick={() => (tab = 'apps')}>
-        Applications
-      </button>
-      <button class="nav-btn" class:active={tab === 'packages'} onclick={() => (tab = 'packages')}>
-        Packages
-      </button>
-      <button class="nav-btn" class:active={tab === 'logs'} onclick={() => (tab = 'logs')}>
-        Logs
-      </button>
-      <button class="nav-btn" class:active={tab === 'settings'} onclick={() => (tab = 'settings')}>
-        Settings
-      </button>
-      <button class="nav-btn" class:active={tab === 'setup'} onclick={() => (tab = 'setup')}>
-        Setup / Doctor
-      </button>
-    </aside>
+    <a class="skip" href="#content">Skip to content</a>
+    <nav class="sidebar" aria-label="Primary">
+      <div class="brand"><img width="36" height="36" src="/archboat.svg" alt="" /><h1>ArchBoat</h1></div>
+      {#each pages as [id, name, Icon]}
+        <button class="nav-btn" class:active={tab === id} class:bottom={id === 'settings'}
+          aria-current={tab === id ? 'page' : undefined} aria-label={name} title={name}
+          onclick={() => (tab = id)}>
+          <Icon size={18} /><span>{name}</span>
+        </button>
+      {/each}
+    </nav>
   {/if}
 
-  <main
+  <main id="content" tabindex="-1"
     class="main"
     class:desktop-tab={tab === 'desktop' && !desktopFullscreen}
     class:desktop-fullscreen={tab === 'desktop' && desktopFullscreen}
@@ -82,7 +67,7 @@
     {#if tab === 'setup'}
       <SetupWizard onDone={() => (tab = 'dashboard')} />
     {:else if tab === 'dashboard'}
-      <Dashboard />
+      <Dashboard openDesktop={() => (tab = 'desktop')} />
     {:else if tab === 'desktop'}
       <DesktopView onFullscreenChange={(fs) => (desktopFullscreen = fs)} />
     {:else if tab === 'sandbox'}

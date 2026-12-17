@@ -171,6 +171,10 @@ pub fn desktop_packages_for_config(cfg: &Config) -> Vec<String> {
     }
     if wm == "xfce4" {
         push_unique(&mut pkgs, &["xorg-xprop"]);
+    } else if is_wayland_wm(&wm) {
+        push_unique(&mut pkgs, &["swaybg"]);
+    } else if wm != DESKTOP_WM_CUSTOM {
+        push_unique(&mut pkgs, &["feh"]);
     }
     if wm != "custom" {
         return pkgs;
@@ -871,6 +875,62 @@ pub fn start_desktop(paths: &Paths, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+// Stream the bundled image into guest storage without adding a host bind mount.
+fn install_wallpaper(name: &str, uid: u32, gid: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            "--user",
+            &format!("{uid}:{gid}"),
+            name,
+            "sh",
+            "-ec",
+            r#"dir=/home/dev/.local/share/backgrounds
+            mkdir -p "$dir"
+            file="$dir/archboat-harbor.png"
+            if test -s "$file"; then cat >/dev/null; exit; fi
+            tmp=$(mktemp "$dir/.harbor.XXXXXX")
+            trap 'rm -f "$tmp"' EXIT
+            cat > "$tmp"
+            mv -T "$tmp" "$file""#,
+        ])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(include_bytes!("../../../gui/public/harbor.png"));
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
+        return Err(std::io::Error::other("guest wallpaper installation failed"));
+    }
+    Ok(())
+}
+
+fn apply_wallpaper(cfg: &Config, wm: &str, uid: u32, gid: u32, socket: Option<&str>) {
+    if wm == DESKTOP_WM_CUSTOM || install_wallpaper(&cfg.container_name, uid, gid).is_err() {
+        return;
+    }
+    let cmd = vec![
+        "sh".into(),
+        "-c".into(),
+        include_str!("wallpaper.sh").into(),
+        "wallpaper".into(),
+        wm.into(),
+    ];
+    let args = if socket.is_some() {
+        build_wayland_exec_args(&cfg.container_name, uid, gid, true, socket, &cmd)
+    } else {
+        build_desktop_exec_args(&cfg.container_name, uid, gid, true, true, &cmd)
+    };
+    let _ = DockerCli::run_capture(&args);
+}
+
 fn start_x11_desktop(cfg: &Config, wm: &str, uid: u32, gid: u32, w: u32, h: u32) -> Result<()> {
     if !is_xvnc_running(&cfg.container_name, uid, gid)? {
         // Clear stale locks/sockets before starting Xvnc :99.
@@ -947,6 +1007,7 @@ fn start_x11_desktop(cfg: &Config, wm: &str, uid: u32, gid: u32, w: u32, h: u32)
             true,
             &launch_cmd,
         ))?;
+        apply_wallpaper(cfg, wm, uid, gid, None);
         // Give XFCE a moment to map windows; xfwm4 sometimes needs an explicit start.
         if normalize_desktop_wm(wm).as_str() == DESKTOP_WM_XFCE4 {
             let ensure_wm = vec![
@@ -1046,6 +1107,7 @@ fn start_wayland_desktop(cfg: &Config, wm: &str, uid: u32, gid: u32, w: u32, h: 
 
     // Start wayvnc bound to the compositor socket, serving the unix VNC socket.
     if !is_process_running(&cfg.container_name, uid, gid, "wayvnc")? {
+        apply_wallpaper(cfg, wm, uid, gid, Some(&wayland_display));
         let wayvnc_cmd = build_wayvnc_launch_cmd();
         DockerCli::run_capture(&build_wayland_exec_args(
             &cfg.container_name,
@@ -1485,6 +1547,7 @@ OpenGL core profile version string: 4.6
         let pkgs = desktop_packages_for_config(&cfg);
         assert!(pkgs.contains(&"tigervnc".to_string()));
         assert!(pkgs.contains(&"i3-wm".to_string()));
+        assert!(pkgs.contains(&"feh".to_string()));
         assert_eq!(desktop_backend_name_for_wm("i3"), "TigerVNC Xvnc + i3");
 
         cfg.desktop.wm = "openbox".into();
@@ -1496,6 +1559,7 @@ OpenGL core profile version string: 4.6
         let pkgs = desktop_packages_for_config(&cfg);
         assert!(pkgs.contains(&"wayvnc".to_string()));
         assert!(pkgs.contains(&"sway".to_string()));
+        assert!(pkgs.contains(&"swaybg".to_string()));
         assert!(is_wayland_wm(&cfg.desktop.wm));
 
         cfg.desktop.wm = "hyprland".into();
@@ -1513,6 +1577,7 @@ OpenGL core profile version string: 4.6
         let pkgs = desktop_packages_for_config(&cfg);
         assert!(pkgs.contains(&"htop".to_string()));
         assert!(pkgs.contains(&"i3-wm".to_string()));
+        assert!(!pkgs.contains(&"feh".to_string()));
         let cmd = build_custom_launch_cmd(&cfg).unwrap();
         assert_eq!(cmd, vec!["dbus-run-session", "i3"]);
     }

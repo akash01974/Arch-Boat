@@ -84,6 +84,13 @@ access to `/dev/dri/renderD128`. This increases access to the GPU driver.
 Both Wayland sessions use wayvnc over a private Unix socket. Desktop configs
 live under `/home/dev/.config` on the persistent Docker volume.
 
+Midnight Harbor is bundled offline. When a preset starts, ArchBoat copies
+the wallpaper to `/home/dev/.local/share/backgrounds/archboat-harbor.png`
+inside the guest. XFCE keeps your existing wallpaper selection. Other
+presets use `feh` (X11) or `swaybg` (Wayland) when available. Run
+`archboat desktop install` to add missing helpers to an older preset.
+Custom sessions manage their own backgrounds.
+
 ```sh
 archboat desktop stop
 archboat desktop wm sway

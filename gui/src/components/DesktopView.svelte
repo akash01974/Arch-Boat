@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { Maximize, Minimize, SlidersHorizontal, RefreshCw, Unplug, Keyboard } from '@lucide/svelte';
   import RFB, { type RFBChannel } from '@novnc/novnc';
   import { api, type DesktopStatus } from '../lib/api';
 
@@ -405,19 +406,16 @@
       {:else if status?.installed}
         <span class="badge">Stopped</span>
       {:else}
-        <span class="badge fail">Not Installed</span>
+        <span class="badge fail">Not installed</span>
       {/if}
 
-      <span class="muted" style="font-size: 12px;">
-        {desktopTitle || status?.backend || 'XFCE4'}
-        {#if status?.gpu_renderer}
-          | {status.gpu_renderer}
-        {/if}
+      <span class="session-name" title={desktopTitle || status?.backend || wm}>
+        {desktopTitle || status?.backend || wm}
       </span>
     </div>
 
-    <div class="row" style="gap: 6px;">
-      <select bind:value={selectedResolution} onchange={onResolutionChange} disabled={busy}>
+    <div class="row" style="gap: 8px;">
+      <select aria-label="Desktop resolution" bind:value={selectedResolution} onchange={onResolutionChange} disabled={busy}>
         {#each RESOLUTIONS as res}
           <option value={res}>{res === 'auto' ? 'Auto (Fit)' : res}</option>
         {/each}
@@ -428,48 +426,43 @@
           onclick={releaseInput}
           title="Release keyboard/mouse capture (Ctrl+Shift+Esc)"
         >
-          Release Input
+          <Keyboard size={16}/> Release input
         </button>
-        <button onclick={reconnectDisplay} disabled={busy}>Reconnect</button>
-        <button class="danger" onclick={disconnectDisplay} disabled={busy}>Disconnect</button>
-      {:else}
-        <button
-          class="primary"
-          onclick={connectDisplay}
-          disabled={busy || connecting || !status?.installed}
-        >
-          {connecting ? 'Connecting...' : 'Open / Connect'}
-        </button>
+        <button onclick={reconnectDisplay} disabled={busy} title="Reconnect" aria-label="Reconnect"><RefreshCw size={16}/></button>
+        <button onclick={disconnectDisplay} disabled={busy} title="Disconnect" aria-label="Disconnect"><Unplug size={16}/></button>
+      {:else if connecting}
+        <span role="status">Connecting…</span>
       {/if}
 
       <button
         class:primary={isFullscreen}
         onclick={toggleFullscreen}
-        title="Toggle native fullscreen (F11)"
+        aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"} title="Toggle fullscreen (F11)"
       >
-        {isFullscreen ? 'Exit Fullscreen (F11)' : 'Fullscreen (F11)'}
+        {#if isFullscreen}<Minimize size={16}/>{:else}<Maximize size={16}/>{/if} F11
       </button>
 
       {#if !isFullscreen}
-        <button onclick={() => (showDetails = !showDetails)}>
-          {showDetails ? 'Hide Controls' : 'Controls'}
+        <button aria-expanded={showDetails} onclick={() => (showDetails = !showDetails)}>
+          <SlidersHorizontal size={16}/> Controls
         </button>
       {/if}
     </div>
   </div>
 
   {#if error}
-    <div class="error-banner" style="margin: 6px 0;">{error}</div>
+    <div role="alert" class="error-banner" style="margin: 8px 0;">{error}</div>
   {/if}
   {#if message}
-    <div class="card" style="border-color: var(--accent); padding: 6px 10px; margin: 6px 0;">
+    <div class="card" style="border-color: var(--accent); padding: 8px 12px; margin: 8px 0;">
       {message}
     </div>
   {/if}
 
   {#if showDetails && !isFullscreen}
-    <div class="card" style="padding: 10px 12px; margin: 6px 0;">
-      <div class="between" style="flex-wrap: wrap; gap: 10px;">
+    <div class="card" style="padding: 12px 16px; margin: 0 0 8px;">
+      {#if status?.gpu_renderer}<div class="renderer">Graphics · {status.gpu_renderer}</div>{/if}
+      <div class="between" style="flex-wrap: wrap; gap: 12px;">
         <div class="row" style="gap: 8px;">
           <select aria-label="Window manager" bind:value={wm} disabled={busy || status?.running}>
             {#each ['xfce4','i3','openbox','bspwm','awesome','fluxbox','sway','hyprland','custom'] as name}
@@ -528,10 +521,10 @@
           </span>
         </div>
 
-        <div class="row" style="gap: 6px; flex: 1; min-width: 240px;">
+        <div class="row" style="gap: 8px; flex: 1; min-width: 240px;">
           <input
             type="text"
-            placeholder="Send text to desktop clipboard..."
+            aria-label="Text to send to desktop clipboard" placeholder="Desktop clipboard"
             bind:value={clipboardSendText}
             style="flex: 1;"
             disabled={!connected}
@@ -549,24 +542,24 @@
     </div>
   {/if}
 
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
+    role="region" aria-label="Remote desktop. Press Ctrl+Shift+Esc to release input."
     class="desktop-viewport"
     class:captured={inputCaptured}
-    onmousedown={() => {
+    onpointerdown={() => {
       if (connected) inputCaptured = true;
     }}
   >
     {#if !connected && !connecting}
       <div class="desktop-placeholder">
-        <p class="muted" style="margin: 0 0 10px;">
+        <p class="muted" style="margin: 0 0 12px;">
           {status?.installed
-            ? 'Click "Open / Connect" to start and view the selected desktop.'
-            : 'Install the selected desktop environment inside the container first.'}
+            ? 'Connect to start the desktop session.'
+            : 'Choose a window manager in Controls to install your desktop.'}
         </p>
         {#if status?.installed}
           <button class="primary" onclick={connectDisplay} disabled={busy}>
-            Open / Connect
+            Connect
           </button>
         {/if}
       </div>
@@ -585,17 +578,21 @@
     overflow: hidden;
   }
 
+  .session-name { max-width: 22vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .renderer { margin-bottom: 12px; color: var(--muted); }
+  .desktop-viewport.captured { border-color: var(--accent); }
+
   .desktop-toolbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 6px 8px;
+    padding: 8px 12px;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 6px;
-    margin-bottom: 6px;
+    margin-bottom: 8px;
     flex-shrink: 0;
     outline: none;
   }
@@ -638,7 +635,25 @@
   }
 
   .desktop-placeholder {
+    background: #0a1526ee;
+    border: 1px solid var(--border);
+    border-radius: 12px;
     text-align: center;
     padding: 24px;
+    max-width: 380px;
+  }
+
+  .desktop-viewport:has(.desktop-placeholder) {
+    background: url('/harbor.png') center / cover;
+  }
+
+  .desktop-toolbar .row {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .desktop-root > .card {
+    max-height: 36vh;
+    overflow: auto;
   }
 </style>
