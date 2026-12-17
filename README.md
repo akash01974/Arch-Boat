@@ -84,6 +84,11 @@ access to `/dev/dri/renderD128`. This increases access to the GPU driver.
 Both Wayland sessions use wayvnc over a private Unix socket. Desktop configs
 live under `/home/dev/.config` on the persistent Docker volume.
 
+In the connected desktop toolbar, open **Clipboard** for one-time text transfers.
+**Share text both ways** also sends the current host clipboard and subsequent
+text copies while the viewer is focused. This can include passwords. Sharing
+starts off and resets on disconnect. Transfers are limited to 1 MiB of text.
+
 Midnight Harbor is bundled offline. When a preset starts, ArchBoat copies
 the wallpaper to `/home/dev/.local/share/backgrounds/archboat-harbor.png`
 inside the guest. XFCE keeps your existing wallpaper selection. Other

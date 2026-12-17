@@ -382,6 +382,10 @@ pub fn build_run_args_with_security(
     }
 
     let (uid, gid) = current_uid_gid();
+    // Retry short DNS outages on bridged networks without changing the upstream resolver.
+    if !hardened || spec.config.sandbox.network == NetworkMode::Bridge {
+        args.extend(["--dns-option".into(), "timeout:2".into(), "--dns-option".into(), "attempts:5".into()]);
+    }
     if hardened {
         let sb = &spec.config.sandbox;
         args.push("--user".to_string());
@@ -1529,6 +1533,7 @@ mod tests {
             assert!(!joined.contains(forbidden),"{forbidden}");
         }
         assert!(joined.contains("--pids-limit 512"));
+        assert_eq!(joined.contains("--dns-option timeout:2 --dns-option attempts:5"), network == NetworkMode::Bridge);
         assert_eq!(joined.contains("--network none"), network != NetworkMode::Bridge);
         assert_eq!(joined.contains("--network archboat-sandbox"), network == NetworkMode::Bridge);
         assert_eq!(joined.contains(":/tmp/runtime/proxy:ro"), network == NetworkMode::ProxyOnly);

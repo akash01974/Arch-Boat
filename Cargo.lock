@@ -125,6 +125,7 @@ name = "archboat-gui"
 version = "0.1.0"
 dependencies = [
  "archboat-core",
+ "gtk",
  "serde",
  "serde_json",
  "tauri",

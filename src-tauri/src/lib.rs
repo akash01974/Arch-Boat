@@ -54,6 +54,8 @@ pub fn run() {
             commands::sandbox_restore_snapshot,
             commands::sandbox_reset_env,
             commands::sandbox_apply_config,
+            commands::read_host_clipboard,
+            commands::write_host_clipboard,
             commands::desktop_status,
             commands::desktop_install,
             commands::desktop_uninstall,

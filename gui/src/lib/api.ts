@@ -269,6 +269,8 @@ export const api = {
     invoke<void>('sandbox_reset_env', { purgeHome, confirmName: confirmName ?? null }),
   sandboxApplyConfig: (mode: OperatingMode, sandbox: SandboxConfig) =>
     invoke<void>('sandbox_apply_config', { mode, sandbox }),
+  readHostClipboard: () => invoke<string | null>("read_host_clipboard"),
+  writeHostClipboard: (text: string) => invoke<void>("write_host_clipboard", { text }),
   desktopStatus: () => invoke<DesktopStatus>('desktop_status'),
   desktopInstall: () => invoke<void>('desktop_install'),
   desktopUninstall: () => invoke<void>('desktop_uninstall'),

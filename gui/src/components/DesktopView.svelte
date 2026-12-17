@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Maximize, Minimize, SlidersHorizontal, RefreshCw, Unplug, Keyboard } from '@lucide/svelte';
+  import { Maximize, Minimize, SlidersHorizontal, RefreshCw, Unplug, Keyboard, Clipboard } from '@lucide/svelte';
   import RFB, { type RFBChannel } from '@novnc/novnc';
   import { api, type DesktopStatus } from '../lib/api';
 
@@ -91,6 +91,12 @@
   let error = $state('');
   let message = $state('');
 
+  let showClipboard = $state(false);
+  let shareText = $state(false);
+  let clipboardNote = $state('');
+  let lastShared = '';
+  let clipboardVersion = 0;
+  let clipboardReading = false;
   let clipboardSendText = $state('');
   let clipboardReceivedText = $state('');
 
@@ -140,7 +146,14 @@
     }
   }
 
+  function resetClipboard() {
+    clipboardVersion++;
+    lastShared = clipboardSendText = clipboardReceivedText = clipboardNote = '';
+    showClipboard = shareText = false;
+  }
+
   function cleanupRfb(skipBackendDisconnect = false) {
+    resetClipboard();
     if (transport) {
       transport.notifyBackend = !skipBackendDisconnect;
     }
@@ -236,6 +249,8 @@
       });
 
       client.addEventListener('disconnect', (ev: Event) => {
+        if (client !== rfb) return;
+        resetClipboard();
         const detail = (ev as CustomEvent<{ clean?: boolean }>).detail;
         connected = false;
         connecting = false;
@@ -253,7 +268,12 @@
       client.addEventListener('clipboard', (ev: Event) => {
         const detail = (ev as CustomEvent<{ text?: string }>).detail;
         if (typeof detail?.text === 'string') {
+          if (client !== rfb || !connected) return;
+          clipboardVersion++;
           clipboardReceivedText = detail.text;
+          if (shareText && document.hasFocus() && detail.text !== lastShared) {
+            void copyReceivedClipboard();
+          }
         }
       });
 
@@ -320,21 +340,62 @@
     );
   }
 
-  function sendClipboard() {
-    if (!rfb || !connected || !clipboardSendText) return;
-    rfb.clipboardPasteFrom(clipboardSendText);
-    message = 'Sent clipboard text to desktop.';
+  function sendClipboard(text: string) {
+    if (!rfb || !connected || !text) return;
+    if (new TextEncoder().encode(text).length > 1048576) {
+      clipboardNote = 'Text exceeds 1 MiB.';
+      return;
+    }
+    rfb.clipboardPasteFrom(text);
+    clipboardNote = 'Sent to desktop.';
+  }
+
+  async function sendHostClipboard(auto = false) {
+    if (clipboardReading || !connected || (auto && !document.hasFocus())) return;
+    clipboardReading = true;
+    const version = clipboardVersion;
+    try {
+      const text = await api.readHostClipboard();
+      if (version !== clipboardVersion || !connected || (auto && (!shareText || !document.hasFocus()))) return;
+      if (!text) {
+        if (!auto) clipboardNote = 'No text on the host clipboard.';
+        lastShared = '';
+      } else if (!auto || text !== lastShared) {
+        lastShared = text;
+        sendClipboard(text);
+      }
+    } catch (e) {
+      if (version === clipboardVersion) clipboardNote = String(e);
+    } finally {
+      clipboardReading = false;
+    }
   }
 
   async function copyReceivedClipboard() {
-    if (!clipboardReceivedText) return;
+    if (!connected || !clipboardReceivedText) return;
+    const version = clipboardVersion;
+    lastShared = clipboardReceivedText;
     try {
-      await navigator.clipboard.writeText(clipboardReceivedText);
-      message = 'Copied desktop clipboard to host.';
+      await api.writeHostClipboard(clipboardReceivedText);
+      if (version === clipboardVersion) clipboardNote = 'Copied to host.';
     } catch (e) {
-      error = `Clipboard write failed: ${String(e)}`;
+      if (version === clipboardVersion) clipboardNote = String(e);
     }
   }
+
+  $effect(() => {
+    if (!shareText || !connected) return;
+    const sync = () => { void sendHostClipboard(true); };
+    const timer = setInterval(sync, 900);
+    window.addEventListener('focus', sync);
+    sync();
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', sync);
+      clipboardVersion++;
+      lastShared = '';
+    };
+  });
 
   async function setNativeFullscreen(next: boolean) {
     try {
@@ -428,6 +489,10 @@
         >
           <Keyboard size={16}/> Release input
         </button>
+        <button aria-expanded={showClipboard} class:primary={shareText}
+          onclick={() => { releaseInput(); showClipboard = !showClipboard; }}>
+          <Clipboard size={16}/> Clipboard{shareText ? ' on' : ''}
+        </button>
         <button onclick={reconnectDisplay} disabled={busy} title="Reconnect" aria-label="Reconnect"><RefreshCw size={16}/></button>
         <button onclick={disconnectDisplay} disabled={busy} title="Disconnect" aria-label="Disconnect"><Unplug size={16}/></button>
       {:else if connecting}
@@ -457,6 +522,22 @@
     <div class="card" style="border-color: var(--accent); padding: 8px 12px; margin: 8px 0;">
       {message}
     </div>
+  {/if}
+
+  {#if connected && showClipboard}
+    <section class="card clipboard" aria-label="Shared clipboard">
+      <div class="row">
+        <label><input type="checkbox" bind:checked={shareText}/> Share text both ways</label>
+        <button onclick={() => sendHostClipboard()}>Host → desktop</button>
+        <button onclick={copyReceivedClipboard} disabled={!clipboardReceivedText}>Desktop → host</button>
+      </div>
+      <span class="muted">While focused, sharing sends your current clipboard and future copies, including passwords. Disconnecting turns it off.</span>
+      <div class="row">
+        <input aria-label="Text to send to desktop clipboard" placeholder="Or enter text to send" bind:value={clipboardSendText} style="flex:1"/>
+        <button onclick={() => sendClipboard(clipboardSendText)} disabled={!clipboardSendText}>Send</button>
+        <span role="status">{clipboardNote}</span>
+      </div>
+    </section>
   {/if}
 
   {#if showDetails && !isFullscreen}
@@ -521,23 +602,6 @@
           </span>
         </div>
 
-        <div class="row" style="gap: 8px; flex: 1; min-width: 240px;">
-          <input
-            type="text"
-            aria-label="Text to send to desktop clipboard" placeholder="Desktop clipboard"
-            bind:value={clipboardSendText}
-            style="flex: 1;"
-            disabled={!connected}
-          />
-          <button onclick={sendClipboard} disabled={!connected || !clipboardSendText}>
-            Send
-          </button>
-          {#if clipboardReceivedText}
-            <button onclick={copyReceivedClipboard} title={clipboardReceivedText}>
-              Copy Remote
-            </button>
-          {/if}
-        </div>
       </div>
     </div>
   {/if}
@@ -569,6 +633,7 @@
 </div>
 
 <style>
+  .clipboard { display: grid; gap: 8px; margin: 0 0 8px; padding: 12px; }
   .desktop-root {
     display: flex;
     flex-direction: column;

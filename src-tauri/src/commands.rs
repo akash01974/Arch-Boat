@@ -905,3 +905,25 @@ mod tests {
         assert_eq!((w, h), (cap_w, cap_h));
     }
 }
+
+// Synchronous Tauri commands run on the GTK main thread. Only expose the
+// regular text clipboard, never the selection made by highlighting text.
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+#[tauri::command]
+pub fn read_host_clipboard() -> Result<Option<String>, String> {
+    let text = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).wait_for_text();
+    if text.as_ref().is_some_and(|t| t.len() > MAX_CLIPBOARD_BYTES) {
+        return Err("Clipboard text exceeds 1 MiB".into());
+    }
+    Ok(text.map(|t| t.to_string()))
+}
+
+#[tauri::command]
+pub fn write_host_clipboard(text: String) -> Result<(), String> {
+    if text.len() > MAX_CLIPBOARD_BYTES || text.contains('\0') {
+        return Err("Clipboard must contain valid text up to 1 MiB".into());
+    }
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&text);
+    Ok(())
+}
