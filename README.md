@@ -78,7 +78,8 @@ archboat sandbox disable           # returns to Normal Mode
 
 Select a preset before installing. XFCE is the default. The other X11 choices
 are i3, bspwm, openbox, awesome and fluxbox. Sway uses software rendering.
-Hyprland uses a virtual KWin output and needs a compatible GPU render node.
+Hyprland starts under virtual KWin and streams a dedicated headless
+output through WayVNC. It needs a compatible GPU render node.
 In Isolated mode, the explicit `--render-node` option grants the container
 access to `/dev/dri/renderD128`. This increases access to the GPU driver.
 Both Wayland sessions use wayvnc over a private Unix socket. Desktop configs
@@ -87,7 +88,9 @@ live under `/home/dev/.config` on the persistent Docker volume.
 Press **F11** for fullscreen. Move the pointer to the top center or press
 **F8** to reveal the floating toolbar. Move away or press **F8** to hide it.
 **Ctrl+Shift+Esc** releases input and reveals the controls. For sharp text,
-select a resolution matching your display.
+select a resolution matching your display. The viewer requests lossless
+video encodings. Choose **100% (1:1)** to scroll a large desktop without
+shrinking text, or **Fit window** to show the entire desktop.
 
 In the connected desktop toolbar, open **Clipboard** for one-time text transfers.
 **Share text both ways** also sends the current host clipboard and subsequent

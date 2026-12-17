@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { Maximize, Minimize, SlidersHorizontal, RefreshCw, Unplug, Keyboard, Clipboard } from '@lucide/svelte';
-  import RFB, { type RFBChannel } from '@novnc/novnc';
+  import type { RFBChannel } from '@novnc/novnc';
+  import RFB from '../lib/losslessRfb';
   import { api, type DesktopStatus } from '../lib/api';
 
   interface Props {
@@ -9,7 +10,7 @@
   }
   let { onFullscreenChange }: Props = $props();
 
-  const RESOLUTIONS = ['auto', '1280x800', '1366x768', '1600x900', '1920x1080'] as const;
+  const RESOLUTIONS = ['auto', 'native', '1280x800', '1366x768', '1600x900', '1920x1080'] as const;
 
   class TauriChannelTransport implements RFBChannel {
     binaryType: BinaryType = 'arraybuffer';
@@ -208,7 +209,7 @@
 
   function applyResizePolicy() {
     if (!rfb) return;
-    rfb.scaleViewport = true;
+    rfb.scaleViewport = selectedResolution !== 'native';
     rfb.resizeSession = false;
   }
 
@@ -263,9 +264,8 @@
       transport = chan;
 
       const client = new RFB(screenEl, chan, { shared: true });
-      // Prefer sharp text on the local VNC bridge over the default JPEG quality.
-      client.qualityLevel = 9;
-      client.scaleViewport = true;
+      client.showDotCursor = true;
+      client.scaleViewport = selectedResolution !== 'native';
       client.resizeSession = false;
       client.focusOnClick = true;
       client.background = '#0a0e12';
@@ -354,7 +354,7 @@
 
   async function onResolutionChange() {
     applyResizePolicy();
-    if (!selectedResolution || selectedResolution === 'auto') {
+    if (!selectedResolution || selectedResolution === 'auto' || selectedResolution === 'native') {
       return;
     }
     await runDesktopAction(`Resolution set to ${selectedResolution}`, () =>
@@ -532,7 +532,7 @@
       <div class="row" style="gap: 8px;">
         <select aria-label="Desktop resolution" bind:value={selectedResolution} onchange={onResolutionChange} disabled={busy}>
           {#each RESOLUTIONS as res}
-            <option value={res}>{res === 'auto' ? 'Auto (Fit)' : res}</option>
+            <option value={res}>{res === 'auto' ? 'Fit window' : res === 'native' ? '100% (1:1)' : res}</option>
           {/each}
         </select>
 

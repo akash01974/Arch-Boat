@@ -453,13 +453,11 @@ pub fn build_sway_output_cmd(width: u32, height: u32) -> Vec<String> {
 
 pub fn build_hyprland_monitor_cmd(width: u32, height: u32) -> Vec<String> {
     vec![
-        "hyprctl".into(),
-        "--instance".into(),
-        "0".into(),
-        "eval".into(),
-        format!(
-            r#"hl.monitor({{output="WAYLAND-1",mode="{width}x{height}@60",position="auto",scale=1}})"#
-        ),
+        "sh".into(),
+        "-c".into(),
+        include_str!("hyprland-output.sh").into(),
+        "archboat".into(),
+        format!("{width}x{height}"),
     ]
 }
 
@@ -1093,14 +1091,14 @@ fn start_wayland_desktop(cfg: &Config, wm: &str, uid: u32, gid: u32, w: u32, h: 
         }
         DESKTOP_WM_HYPRLAND => {
             let cmd = build_hyprland_monitor_cmd(w, h);
-            let _ = DockerCli::run_capture(&build_wayland_exec_args(
+            DockerCli::run_capture(&build_wayland_exec_args(
                 &cfg.container_name,
                 uid,
                 gid,
                 false,
                 Some(&wayland_display),
                 &cmd,
-            ));
+            ))?;
         }
         _ => {}
     }
@@ -1265,8 +1263,6 @@ pub fn desktop_status(paths: &Paths, cfg: &Config) -> Result<DesktopStatus> {
 pub fn set_desktop_resolution(paths: &Paths, cfg: &mut Config, res: &str) -> Result<()> {
     let (w, h) = validate_resolution(res)?;
     let normalized = format!("{w}x{h}");
-    cfg.desktop.resolution = normalized.clone();
-    cfg.save(&paths.config_file)?;
 
     if let Some(info) = inspect_container(&cfg.container_name)? {
         if info.running {
@@ -1274,39 +1270,25 @@ pub fn set_desktop_resolution(paths: &Paths, cfg: &mut Config, res: &str) -> Res
             let wm = desktop_wm(cfg);
             if is_any_session_running(&cfg.container_name, uid, gid, &wm)? {
                 if is_wayland_wm(&wm) {
-                    // Best-effort: apply output resize for known compositors.
-                    if let Ok(wayland_display) = wait_for_wayland_socket(
+                    let display = wait_for_wayland_socket(
                         &cfg.container_name,
                         uid,
                         gid,
                         Duration::from_secs(2),
-                    ) {
-                        match normalize_desktop_wm(&wm).as_str() {
-                            DESKTOP_WM_SWAY => {
-                                let cmd = build_sway_output_cmd(w, h);
-                                let _ = DockerCli::run_capture(&build_wayland_exec_args(
-                                    &cfg.container_name,
-                                    uid,
-                                    gid,
-                                    false,
-                                    Some(&wayland_display),
-                                    &cmd,
-                                ));
-                            }
-                            DESKTOP_WM_HYPRLAND => {
-                                let cmd = build_hyprland_monitor_cmd(w, h);
-                                let _ = DockerCli::run_capture(&build_wayland_exec_args(
-                                    &cfg.container_name,
-                                    uid,
-                                    gid,
-                                    false,
-                                    Some(&wayland_display),
-                                    &cmd,
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
+                    )?;
+                    let cmd = if wm == DESKTOP_WM_HYPRLAND {
+                        build_hyprland_monitor_cmd(w, h)
+                    } else {
+                        build_sway_output_cmd(w, h)
+                    };
+                    DockerCli::run_capture(&build_wayland_exec_args(
+                        &cfg.container_name,
+                        uid,
+                        gid,
+                        false,
+                        Some(&display),
+                        &cmd,
+                    ))?;
                 } else if is_xvnc_running(&cfg.container_name, uid, gid)? {
                     let xrandr_cmd = build_xrandr_resize_cmd(w, h);
                     DockerCli::run_capture(&build_desktop_exec_args(
@@ -1322,6 +1304,8 @@ pub fn set_desktop_resolution(paths: &Paths, cfg: &mut Config, res: &str) -> Res
         }
     }
 
+    cfg.desktop.resolution = normalized.clone();
+    cfg.save(&paths.config_file)?;
     let _ = append_log(
         &paths.logs_dir,
         "INFO",
@@ -1580,6 +1564,14 @@ OpenGL core profile version string: 4.6
         assert!(!pkgs.contains(&"feh".to_string()));
         let cmd = build_custom_launch_cmd(&cfg).unwrap();
         assert_eq!(cmd, vec!["dbus-run-session", "i3"]);
+    }
+
+    #[test]
+    fn hyprland_uses_headless_output_for_start_and_resize() {
+        let cmd = build_hyprland_monitor_cmd(1920, 1080);
+        assert_eq!(cmd.last().unwrap(), "1920x1080");
+        assert!(cmd[2].contains("output create headless"));
+        assert!(cmd[2].contains("WAYLAND-1',disabled=true"));
     }
 
     #[test]

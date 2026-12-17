@@ -23,6 +23,9 @@ declare module '@novnc/novnc' {
   }
 
   export default class RFB extends EventTarget {
+    static messages: {
+      clientEncodings(socket: unknown, encodings: number[]): void;
+    };
     constructor(target: HTMLElement, urlOrChannel: string | RFBChannel, options?: RFBOptions);
     viewOnly: boolean;
     focusOnClick: boolean;
