@@ -84,6 +84,11 @@ access to `/dev/dri/renderD128`. This increases access to the GPU driver.
 Both Wayland sessions use wayvnc over a private Unix socket. Desktop configs
 live under `/home/dev/.config` on the persistent Docker volume.
 
+Press **F11** for fullscreen. Move the pointer to the top center or press
+**F8** to reveal the floating toolbar. Move away or press **F8** to hide it.
+**Ctrl+Shift+Esc** releases input and reveals the controls. For sharp text,
+select a resolution matching your display.
+
 In the connected desktop toolbar, open **Clipboard** for one-time text transfers.
 **Share text both ways** also sends the current host clipboard and subsequent
 text copies while the viewer is focused. This can include passwords. Sharing

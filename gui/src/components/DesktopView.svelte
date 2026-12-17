@@ -86,6 +86,33 @@
   let connected = $state(false);
   let desktopTitle = $state('');
   let isFullscreen = $state(false);
+  let toolbarOpen = $state(false);
+  let toolbarTimer: ReturnType<typeof setTimeout> | undefined;
+  const overlay = $derived(isFullscreen && connected);
+
+  function revealToolbar() {
+    clearTimeout(toolbarTimer);
+    toolbarOpen = true;
+  }
+
+  function hideToolbar() {
+    clearTimeout(toolbarTimer);
+    toolbarOpen = false;
+    showClipboard = false;
+  }
+
+  function scheduleHide() {
+    clearTimeout(toolbarTimer);
+    toolbarTimer = setTimeout(() => {
+      if (!showClipboard && !toolbarEl?.matches(':hover') && !toolbarEl?.querySelector(':focus-visible')) hideToolbar();
+    }, 650);
+  }
+
+  $effect(() => {
+    if (!message) return;
+    const timer = setTimeout(() => { message = ''; }, 2400);
+    return () => clearTimeout(timer);
+  });
   let inputCaptured = $state(false);
   let showDetails = $state(false);
   let error = $state('');
@@ -154,6 +181,7 @@
 
   function cleanupRfb(skipBackendDisconnect = false) {
     resetClipboard();
+    hideToolbar();
     if (transport) {
       transport.notifyBackend = !skipBackendDisconnect;
     }
@@ -235,6 +263,8 @@
       transport = chan;
 
       const client = new RFB(screenEl, chan, { shared: true });
+      // Prefer sharp text on the local VNC bridge over the default JPEG quality.
+      client.qualityLevel = 9;
       client.scaleViewport = true;
       client.resizeSession = false;
       client.focusOnClick = true;
@@ -400,6 +430,7 @@
   async function setNativeFullscreen(next: boolean) {
     try {
       const actual = await api.desktopSetFullscreen(next);
+      hideToolbar();
       isFullscreen = actual;
       onFullscreenChange?.(actual);
     } catch (e) {
@@ -412,6 +443,19 @@
   }
 
   function handleWindowKeydown(ev: KeyboardEvent) {
+    if (ev.key === 'F8' && overlay) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.repeat) return;
+      if (toolbarOpen) {
+        hideToolbar();
+        rfb?.focus();
+      } else {
+        revealToolbar();
+        releaseInput();
+      }
+      return;
+    }
     if (ev.key === 'F11') {
       ev.preventDefault();
       ev.stopPropagation();
@@ -421,6 +465,7 @@
     if (ev.ctrlKey && ev.shiftKey && ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
+      if (overlay) revealToolbar();
       releaseInput();
     }
   }
@@ -447,6 +492,7 @@
   });
 
   onDestroy(() => {
+    clearTimeout(toolbarTimer);
     window.removeEventListener('keydown', handleWindowKeydown, { capture: true });
     if (isFullscreen) {
       void api.desktopSetFullscreen(false).catch(() => {});
@@ -458,86 +504,95 @@
 </script>
 
 <div class="desktop-root" class:fullscreen-mode={isFullscreen}>
-  <div bind:this={toolbarEl} class="desktop-toolbar" tabindex="-1">
-    <div class="row" style="gap: 8px;">
-      {#if connected}
-        <span class="badge pass">Connected</span>
-      {:else if status?.running}
-        <span class="badge warn">Running</span>
-      {:else if status?.installed}
-        <span class="badge">Stopped</span>
-      {:else}
-        <span class="badge fail">Not installed</span>
-      {/if}
+  {#if overlay && !toolbarOpen}
+    <button class="toolbar-handle" aria-label="Show desktop toolbar (F8)"
+      aria-keyshortcuts="F8" title="Show desktop toolbar (F8)"
+      onpointerenter={() => { revealToolbar(); scheduleHide(); }} onclick={() => { revealToolbar(); releaseInput(); }}>
+    </button>
+  {/if}
+  <div role="group" aria-label="Desktop controls" class="tools" class:overlay class:concealed={overlay && !toolbarOpen}
+    onpointerenter={() => overlay && revealToolbar()} onpointerleave={() => overlay && scheduleHide()}>
+    <div bind:this={toolbarEl} class="desktop-toolbar" tabindex="-1">
+      <div class="row" style="gap: 8px;">
+        {#if connected}
+          <span class="badge pass">Connected</span>
+        {:else if status?.running}
+          <span class="badge warn">Running</span>
+        {:else if status?.installed}
+          <span class="badge">Stopped</span>
+        {:else}
+          <span class="badge fail">Not installed</span>
+        {/if}
 
-      <span class="session-name" title={desktopTitle || status?.backend || wm}>
-        {desktopTitle || status?.backend || wm}
-      </span>
-    </div>
+        <span class="session-name" title={desktopTitle || status?.backend || wm}>
+          {desktopTitle || status?.backend || wm}
+        </span>
+      </div>
 
-    <div class="row" style="gap: 8px;">
-      <select aria-label="Desktop resolution" bind:value={selectedResolution} onchange={onResolutionChange} disabled={busy}>
-        {#each RESOLUTIONS as res}
-          <option value={res}>{res === 'auto' ? 'Auto (Fit)' : res}</option>
-        {/each}
-      </select>
+      <div class="row" style="gap: 8px;">
+        <select aria-label="Desktop resolution" bind:value={selectedResolution} onchange={onResolutionChange} disabled={busy}>
+          {#each RESOLUTIONS as res}
+            <option value={res}>{res === 'auto' ? 'Auto (Fit)' : res}</option>
+          {/each}
+        </select>
 
-      {#if connected}
+        {#if connected}
+          <button
+            onclick={releaseInput}
+            title="Release keyboard/mouse capture (Ctrl+Shift+Esc)"
+          >
+            <Keyboard size={16}/> Release input
+          </button>
+          <button aria-expanded={showClipboard} class:primary={shareText}
+            onclick={() => { releaseInput(); showClipboard = !showClipboard; }}>
+            <Clipboard size={16}/> Clipboard{shareText ? ' on' : ''}
+          </button>
+          <button onclick={reconnectDisplay} disabled={busy} title="Reconnect" aria-label="Reconnect"><RefreshCw size={16}/></button>
+          <button onclick={disconnectDisplay} disabled={busy} title="Disconnect" aria-label="Disconnect"><Unplug size={16}/></button>
+        {:else if connecting}
+          <span role="status">Connecting…</span>
+        {/if}
+
         <button
-          onclick={releaseInput}
-          title="Release keyboard/mouse capture (Ctrl+Shift+Esc)"
+          class:primary={isFullscreen}
+          onclick={toggleFullscreen}
+          aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"} title="Toggle fullscreen (F11)"
         >
-          <Keyboard size={16}/> Release input
+          {#if isFullscreen}<Minimize size={16}/>{:else}<Maximize size={16}/>{/if} F11
         </button>
-        <button aria-expanded={showClipboard} class:primary={shareText}
-          onclick={() => { releaseInput(); showClipboard = !showClipboard; }}>
-          <Clipboard size={16}/> Clipboard{shareText ? ' on' : ''}
-        </button>
-        <button onclick={reconnectDisplay} disabled={busy} title="Reconnect" aria-label="Reconnect"><RefreshCw size={16}/></button>
-        <button onclick={disconnectDisplay} disabled={busy} title="Disconnect" aria-label="Disconnect"><Unplug size={16}/></button>
-      {:else if connecting}
-        <span role="status">Connecting…</span>
-      {/if}
 
-      <button
-        class:primary={isFullscreen}
-        onclick={toggleFullscreen}
-        aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"} title="Toggle fullscreen (F11)"
-      >
-        {#if isFullscreen}<Minimize size={16}/>{:else}<Maximize size={16}/>{/if} F11
-      </button>
-
-      {#if !isFullscreen}
-        <button aria-expanded={showDetails} onclick={() => (showDetails = !showDetails)}>
-          <SlidersHorizontal size={16}/> Controls
-        </button>
-      {/if}
+        {#if !isFullscreen}
+          <button aria-expanded={showDetails} onclick={() => (showDetails = !showDetails)}>
+            <SlidersHorizontal size={16}/> Controls
+          </button>
+        {/if}
+      </div>
     </div>
+
+
+
+    {#if connected && showClipboard}
+      <section class="card clipboard" aria-label="Shared clipboard">
+        <div class="row">
+          <label><input type="checkbox" bind:checked={shareText}/> Share text both ways</label>
+          <button onclick={() => sendHostClipboard()}>Host → desktop</button>
+          <button onclick={copyReceivedClipboard} disabled={!clipboardReceivedText}>Desktop → host</button>
+        </div>
+        <span class="muted">While focused, sharing sends your current clipboard and future copies, including passwords. Disconnecting turns it off.</span>
+        <div class="row">
+          <input aria-label="Text to send to desktop clipboard" placeholder="Or enter text to send" bind:value={clipboardSendText} style="flex:1"/>
+          <button onclick={() => sendClipboard(clipboardSendText)} disabled={!clipboardSendText}>Send</button>
+          <span role="status">{clipboardNote}</span>
+        </div>
+      </section>
+    {/if}
   </div>
-
   {#if error}
-    <div role="alert" class="error-banner" style="margin: 8px 0;">{error}</div>
-  {/if}
-  {#if message}
-    <div class="card" style="border-color: var(--accent); padding: 8px 12px; margin: 8px 0;">
-      {message}
+    <div role="alert" class="error-banner feedback">{error}
+      <button onclick={() => error = ''}>Dismiss</button>
     </div>
-  {/if}
-
-  {#if connected && showClipboard}
-    <section class="card clipboard" aria-label="Shared clipboard">
-      <div class="row">
-        <label><input type="checkbox" bind:checked={shareText}/> Share text both ways</label>
-        <button onclick={() => sendHostClipboard()}>Host → desktop</button>
-        <button onclick={copyReceivedClipboard} disabled={!clipboardReceivedText}>Desktop → host</button>
-      </div>
-      <span class="muted">While focused, sharing sends your current clipboard and future copies, including passwords. Disconnecting turns it off.</span>
-      <div class="row">
-        <input aria-label="Text to send to desktop clipboard" placeholder="Or enter text to send" bind:value={clipboardSendText} style="flex:1"/>
-        <button onclick={() => sendClipboard(clipboardSendText)} disabled={!clipboardSendText}>Send</button>
-        <span role="status">{clipboardNote}</span>
-      </div>
-    </section>
+  {:else if message}
+    <div class="feedback card" role="status">{message}</div>
   {/if}
 
   {#if showDetails && !isFullscreen}
@@ -611,6 +666,7 @@
     class="desktop-viewport"
     class:captured={inputCaptured}
     onpointerdown={() => {
+      if (overlay) hideToolbar();
       if (connected) inputCaptured = true;
     }}
   >
@@ -634,7 +690,54 @@
 
 <style>
   .clipboard { display: grid; gap: 8px; margin: 0 0 8px; padding: 12px; }
+  .tools { flex-shrink: 0; }
+  .tools.overlay {
+    position: absolute;
+    inset: 0 0 auto;
+    z-index: 3;
+    max-height: 90%;
+    overflow: auto;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .tools.concealed { visibility: hidden; pointer-events: none; }
+  button.toolbar-handle {
+    position: absolute;
+    z-index: 2;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 96px;
+    min-height: 0;
+    height: 12px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  .toolbar-handle::before {
+    content: '';
+    width: 56px;
+    height: 4px;
+    border-radius: 4px;
+    background: #b0d7f4;
+    box-shadow: 0 0 0 1px #142233ab;
+  }
+  .feedback {
+    position: absolute;
+    z-index: 4;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: 90%;
+    max-height: 40%;
+    overflow: auto;
+    margin: 0;
+    padding: 8px 12px;
+    background: var(--surface);
+  }
+  .feedback.card { pointer-events: none; }
   .desktop-root {
+    position: relative;
     display: flex;
     flex-direction: column;
     flex: 1;
@@ -717,7 +820,7 @@
     overflow-wrap: anywhere;
   }
 
-  .desktop-root > .card {
+  .desktop-root > .card, .clipboard {
     max-height: 36vh;
     overflow: auto;
   }
