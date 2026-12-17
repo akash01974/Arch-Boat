@@ -87,6 +87,10 @@ export interface SandboxSnapshotInfo {
 }
 
 export interface DesktopConfig {
+  wm: string;
+  render_node: boolean;
+  custom_packages: string[];
+  custom_command: string[];
   enabled: boolean;
   resolution: string;
   use_prime: boolean;

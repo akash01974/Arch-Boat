@@ -661,8 +661,21 @@ fn validate_all_shared_folders(cfg: &Config) -> Result<Vec<ValidatedFolder>> {
     Ok(out)
 }
 
-fn resolve_session(override_sess: Option<&HostSession>) -> HostSession {
-    override_sess.cloned().unwrap_or_else(detect_host_session)
+fn resolve_session(cfg: &Config, override_sess: Option<&HostSession>) -> HostSession {
+    let mut session = override_sess.cloned().unwrap_or_else(detect_host_session);
+    if cfg.mode == crate::security::OperatingMode::Isolated {
+        session.wayland_socket = None;
+        session.wayland_socket_exists = false;
+        session.wayland_display = None;
+        session.xauthority = None;
+        session.display = None;
+        session.x11_socket = None;
+        session.x11_socket_exists = false;
+        session.pulse_socket = None;
+        session.pulse_socket_exists = false;
+        session.dri_devices.clear();
+    }
+    session
 }
 
 fn build_base_image(cfg: &Config, base_role: &str, minimal_test: bool) -> Result<()> {
@@ -732,7 +745,7 @@ pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
     prepare_network(paths,cfg)?;
     ensure_managed_volume(cfg, vol_role)?;
 
-    let session = resolve_session(opts.session_override.as_ref());
+    let session = resolve_session(cfg, opts.session_override.as_ref());
     let validated_folders = validate_all_shared_folders(cfg)?;
     let _ = refresh_xauth(&session, &paths.xauth_dir)?;
 
@@ -835,8 +848,8 @@ pub fn create(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
 pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSession> {
     ensure_no_unlabeled_collisions(cfg, false, false)?;
 
-    let mut session = resolve_session(opts.session_override.as_ref());
-    if opts.wait_for_session && opts.session_override.is_none() {
+    let mut session = resolve_session(cfg, opts.session_override.as_ref());
+    if opts.wait_for_session && cfg.mode != crate::security::OperatingMode::Isolated && opts.session_override.is_none() {
         let rt = session.runtime_dir.clone().ok_or_else(|| {
             ArchBoatError::Environment("XDG_RUNTIME_DIR is not set".to_string())
         })?;
@@ -1052,8 +1065,21 @@ fn exec_internal(
     opts: &StartOptions,
     cmd: &[String],
 ) -> Result<i32> {
-    let session = start(paths, cfg, opts)?;
-    let has_xauth_file = refresh_xauth(&session, &paths.xauth_dir)?;
+    let mut session = start(paths, cfg, opts)?;
+    let isolated = cfg.mode == crate::security::OperatingMode::Isolated;
+    let has_xauth_file = !isolated && refresh_xauth(&session, &paths.xauth_dir)?;
+    let mut private_cmd = Vec::new();
+    if isolated && cfg.desktop.enabled {
+        if matches!(cfg.desktop.wm.as_str(), "sway" | "hyprland") {
+            private_cmd.extend(["sh".into(), "-c".into(), r#"for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+                if test -S "$sock"; then export WAYLAND_DISPLAY="${sock##*/}"; break; fi
+            done
+            exec "$@""#.into(), "archboat".into()]);
+        } else {
+            session.display = Some(crate::desktop_session::DESKTOP_DISPLAY.into());
+        }
+    }
+    private_cmd.extend_from_slice(cmd);
     let exec_user = if cfg.mode == crate::security::OperatingMode::Hardened {
         Some(current_uid_gid())
     } else {
@@ -1063,11 +1089,11 @@ fn exec_internal(
         container_name: &cfg.container_name,
         interactive_tty,
         detached,
-        prime,
+        prime: prime && !isolated,
         session: &session,
         has_xauth_file,
         exec_user,
-        command: cmd,
+        command: &private_cmd,
     })?;
     DockerCli::run_inherit(&args)
 }
@@ -1076,7 +1102,7 @@ pub fn status(paths: &Paths, cfg: &Config) -> Result<LifecycleStatus> {
     ensure_no_unlabeled_collisions(cfg, false, true)?;
     let info = inspect_container(&cfg.container_name)?;
     let vol_labels = inspect_volume_labels(&cfg.home_volume)?;
-    let session = detect_host_session();
+    let session = resolve_session(cfg, None);
     let validated = validate_all_shared_folders(cfg).unwrap_or_default();
     let gpu_mode = detect_gpu_mode();
     let dri_gids = sorted_dri_gids(&session);
@@ -1623,9 +1649,19 @@ fn initialize_runtime(cfg: &Config, minimal: bool) -> Result<()> {
             DockerCli::run_capture(&["exec".into(),"-u".into(),"0".into(),cfg.container_name.clone(),"sh".into(),"-ec".into(),
                 r#"printf '%s\n' 'Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"' > /etc/sudoers.d/archboat-proxy && chmod 0440 /etc/sudoers.d/archboat-proxy"#.into()])?;
         }
+        let ready = || DockerCli::run_capture(&[
+            "exec".into(), cfg.container_name.clone(), "grep".into(), "-E".into(),
+            "0100007F:1FB6 +00000000:0000 +0A".into(), "/proc/net/tcp".into(),
+        ]).is_ok();
+        if ready() { return Ok(()); }
         let mut args = vec!["exec".into(),"-d".into(),cfg.container_name.clone()];
         args.extend(crate::sandbox_proxy::build_container_proxy_forwarder_cmd());
         DockerCli::run_capture(&args)?;
+        for _ in 0..20 {
+            if ready() { return Ok(()); }
+            std::thread::sleep(Duration::from_millis(75));
+        }
+        return Err(ArchBoatError::Environment("Proxy forwarder did not listen on 127.0.0.1:8118".into()));
     }
     Ok(())
 }

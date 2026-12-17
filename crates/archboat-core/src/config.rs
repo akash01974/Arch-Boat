@@ -84,6 +84,10 @@ pub struct ValidatedFolder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
+    pub wm: String,
+    pub render_node: bool,
+    pub custom_packages: Vec<String>,
+    pub custom_command: Vec<String>,
     pub enabled: bool,
     pub resolution: String,
     pub use_prime: bool,
@@ -92,6 +96,10 @@ pub struct DesktopConfig {
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
+            wm: "xfce4".into(),
+            render_node: false,
+            custom_packages: Vec::new(),
+            custom_command: Vec::new(),
             enabled: false,
             resolution: "1280x800".to_string(),
             use_prime: false,
@@ -414,6 +422,7 @@ mod tests {
                 enabled: true,
                 resolution: "1920x1080".to_string(),
                 use_prime: true,
+                ..Default::default()
             },
             ..Default::default()
         };

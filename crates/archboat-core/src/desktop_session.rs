@@ -47,6 +47,182 @@ pub const DESKTOP_XFCE_PACKAGES: &[&str] = &[
     "adwaita-icon-theme",
 ];
 
+/// Common packages for X11 (Xvnc) desktop presets.
+pub const DESKTOP_X11_BASE_PACKAGES: &[&str] = &[
+    "tigervnc",
+    "xorg-xrandr",
+    "xterm",
+    "noto-fonts",
+    "xclip",
+    "socat",
+    "dbus",
+];
+
+/// Common packages for Wayland (wayvnc) desktop presets.
+pub const DESKTOP_WAYLAND_BASE_PACKAGES: &[&str] = &[
+    "wayvnc",
+    "xorg-xwayland",
+    "noto-fonts",
+    "socat",
+    "dbus",
+    "mesa",
+];
+
+pub const DESKTOP_WM_XFCE4: &str = "xfce4";
+pub const DESKTOP_WM_I3: &str = "i3";
+pub const DESKTOP_WM_BSPWM: &str = "bspwm";
+pub const DESKTOP_WM_OPENBOX: &str = "openbox";
+pub const DESKTOP_WM_AWESOME: &str = "awesome";
+pub const DESKTOP_WM_FLUXBOX: &str = "fluxbox";
+pub const DESKTOP_WM_SWAY: &str = "sway";
+pub const DESKTOP_WM_HYPRLAND: &str = "hyprland";
+pub const DESKTOP_WM_CUSTOM: &str = "custom";
+
+pub fn normalize_desktop_wm(wm: &str) -> String {
+    let wm = wm.trim().to_ascii_lowercase();
+    if wm.is_empty() {
+        DESKTOP_WM_XFCE4.to_string()
+    } else {
+        wm
+    }
+}
+
+pub fn is_wayland_wm(wm: &str) -> bool {
+    matches!(
+        normalize_desktop_wm(wm).as_str(),
+        DESKTOP_WM_SWAY | DESKTOP_WM_HYPRLAND
+    )
+}
+
+pub fn desktop_backend_name_for_wm(wm: &str) -> String {
+    match normalize_desktop_wm(wm).as_str() {
+        DESKTOP_WM_XFCE4 => "TigerVNC Xvnc + XFCE4".to_string(),
+        DESKTOP_WM_I3 => "TigerVNC Xvnc + i3".to_string(),
+        DESKTOP_WM_BSPWM => "TigerVNC Xvnc + bspwm".to_string(),
+        DESKTOP_WM_OPENBOX => "TigerVNC Xvnc + Openbox".to_string(),
+        DESKTOP_WM_AWESOME => "TigerVNC Xvnc + Awesome".to_string(),
+        DESKTOP_WM_FLUXBOX => "TigerVNC Xvnc + Fluxbox".to_string(),
+        DESKTOP_WM_SWAY => "wayvnc (unix socket) + Sway headless".to_string(),
+        DESKTOP_WM_HYPRLAND => "wayvnc (unix socket) + Hyprland headless".to_string(),
+        DESKTOP_WM_CUSTOM => "Custom desktop session".to_string(),
+        other => format!("Custom desktop session ({other})"),
+    }
+}
+
+fn push_unique(pkgs: &mut Vec<String>, vals: &[&str]) {
+    for v in vals {
+        if !pkgs.iter().any(|p| p == v) {
+            pkgs.push((*v).to_string());
+        }
+    }
+}
+
+pub fn desktop_packages_for_config(cfg: &Config) -> Vec<String> {
+    let wm = desktop_wm(cfg);
+    let mut pkgs: Vec<String> = Vec::new();
+    match wm.as_str() {
+        DESKTOP_WM_XFCE4 => push_unique(&mut pkgs, DESKTOP_XFCE_PACKAGES),
+        DESKTOP_WM_I3 => {
+            push_unique(&mut pkgs, DESKTOP_X11_BASE_PACKAGES);
+            push_unique(&mut pkgs, &["i3-wm", "i3status", "dmenu"]);
+        }
+        DESKTOP_WM_BSPWM => {
+            push_unique(&mut pkgs, DESKTOP_X11_BASE_PACKAGES);
+            push_unique(&mut pkgs, &["bspwm", "sxhkd", "xdo"]);
+        }
+        DESKTOP_WM_OPENBOX => {
+            push_unique(&mut pkgs, DESKTOP_X11_BASE_PACKAGES);
+            push_unique(&mut pkgs, &["openbox"]);
+        }
+        DESKTOP_WM_AWESOME => {
+            push_unique(&mut pkgs, DESKTOP_X11_BASE_PACKAGES);
+            push_unique(&mut pkgs, &["awesome"]);
+        }
+        DESKTOP_WM_FLUXBOX => {
+            push_unique(&mut pkgs, DESKTOP_X11_BASE_PACKAGES);
+            push_unique(&mut pkgs, &["fluxbox"]);
+        }
+        DESKTOP_WM_SWAY => {
+            push_unique(&mut pkgs, DESKTOP_WAYLAND_BASE_PACKAGES);
+            push_unique(&mut pkgs, &["sway", "foot"]);
+        }
+        DESKTOP_WM_HYPRLAND => {
+            push_unique(&mut pkgs, DESKTOP_WAYLAND_BASE_PACKAGES);
+            push_unique(&mut pkgs, &["hyprland", "kwin", "foot", "kitty"]);
+        }
+        DESKTOP_WM_CUSTOM => {
+            // Custom can be X11 or Wayland; include both socket tools so user command can choose.
+            push_unique(
+                &mut pkgs,
+                &[
+                    "xorg-xrandr",
+                    "xterm",
+                    "noto-fonts",
+                    "xclip",
+                    "socat",
+                    "dbus",
+                ],
+            );
+            push_unique(&mut pkgs, &["tigervnc", "wayvnc", "xorg-xwayland", "mesa"]);
+        }
+        _ => {
+            push_unique(&mut pkgs, DESKTOP_X11_BASE_PACKAGES);
+        }
+    }
+    if wm == "xfce4" {
+        push_unique(&mut pkgs, &["xorg-xprop"]);
+    }
+    if wm != "custom" {
+        return pkgs;
+    }
+    for p in desktop_custom_packages(cfg) {
+        if !pkgs.iter().any(|x| x == &p) {
+            pkgs.push(p);
+        }
+    }
+    pkgs
+}
+
+pub fn desktop_wm(cfg: &Config) -> String {
+    // cfg.desktop.wm is added by the config owner; default to xfce4 when absent/empty.
+    let wm = cfg.desktop.wm.trim();
+    normalize_desktop_wm(wm)
+}
+
+pub fn desktop_custom_packages(cfg: &Config) -> Vec<String> {
+    cfg.desktop
+        .custom_packages
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+pub fn desktop_custom_command(cfg: &Config) -> Vec<String> {
+    cfg.desktop
+        .custom_command
+        .iter()
+        .map(|s| s.trim_end().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn session_process_names(wm: &str) -> &'static [&'static str] {
+    match normalize_desktop_wm(wm).as_str() {
+        DESKTOP_WM_XFCE4 => &["xfce4-session"],
+        DESKTOP_WM_I3 => &["i3"],
+        DESKTOP_WM_BSPWM => &["bspwm"],
+        DESKTOP_WM_OPENBOX => &["openbox"],
+        DESKTOP_WM_AWESOME => &["awesome"],
+        DESKTOP_WM_FLUXBOX => &["fluxbox"],
+        DESKTOP_WM_SWAY => &["sway"],
+        DESKTOP_WM_HYPRLAND => &["Hyprland", "hyprland"],
+        DESKTOP_WM_CUSTOM => &[],
+        _ => &[],
+    }
+}
+
 /// Runtime status of the ArchBoat XFCE4 + TigerVNC virtual desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopStatus {
@@ -130,25 +306,178 @@ pub fn build_xvnc_args(width: u32, height: u32) -> Vec<String> {
     ]
 }
 
+fn push_env_common(cmd: &mut Vec<String>) {
+    cmd.push("env".to_string());
+    cmd.push("-u".to_string());
+    cmd.push("WAYLAND_DISPLAY".to_string());
+    cmd.push("GDK_BACKEND=x11".to_string());
+    cmd.push("QT_QPA_PLATFORM=xcb".to_string());
+    cmd.push("SDL_VIDEODRIVER=x11".to_string());
+}
+
+fn maybe_push_prime(cmd: &mut Vec<String>, use_prime: bool) {
+    if use_prime {
+        cmd.push("/usr/local/bin/prime".to_string());
+    }
+}
+
 /// Build the `dbus-run-session startxfce4` command, optionally wrapped in `/usr/local/bin/prime`.
 ///
 /// Explicitly unsets `WAYLAND_DISPLAY` and pins `GDK_BACKEND=x11` / `QT_QPA_PLATFORM=xcb` so
 /// XFCE4 and its apps render inside `Xvnc :99` rather than leaking onto the host Wayland session.
 pub fn build_xfce_launch_cmd(use_prime: bool) -> Vec<String> {
-    let mut cmd = vec![
-        "env".to_string(),
-        "-u".to_string(),
-        "WAYLAND_DISPLAY".to_string(),
-        "GDK_BACKEND=x11".to_string(),
-        "QT_QPA_PLATFORM=xcb".to_string(),
-        "SDL_VIDEODRIVER=x11".to_string(),
-    ];
-    if use_prime {
-        cmd.push("/usr/local/bin/prime".to_string());
-    }
+    let mut cmd = Vec::new();
+    push_env_common(&mut cmd);
+    maybe_push_prime(&mut cmd, use_prime);
     cmd.push("dbus-run-session".to_string());
     cmd.push("startxfce4".to_string());
     cmd
+}
+
+/// Build an X11 WM launch command for the given preset. Runs under dbus-run-session.
+pub fn build_x11_wm_launch_cmd(wm: &str, use_prime: bool) -> Vec<String> {
+    let mut cmd = Vec::new();
+    push_env_common(&mut cmd);
+    maybe_push_prime(&mut cmd, use_prime);
+    cmd.push("dbus-run-session".to_string());
+    match normalize_desktop_wm(wm).as_str() {
+        DESKTOP_WM_I3 => cmd.push("i3".to_string()),
+        DESKTOP_WM_BSPWM => cmd.extend(["sh".into(), "-c".into(), "sxhkd & exec bspwm".into()]),
+        DESKTOP_WM_OPENBOX => cmd.push("openbox-session".to_string()),
+        DESKTOP_WM_AWESOME => cmd.push("awesome".to_string()),
+        DESKTOP_WM_FLUXBOX => cmd.push("startfluxbox".to_string()),
+        _ => cmd.push("sh".to_string()),
+    }
+    cmd
+}
+
+/// Build a headless Wayland compositor command. Runs under its own environment;
+/// caller must not inherit the host WAYLAND_DISPLAY.
+pub fn build_wayland_wm_launch_cmd(
+    wm: &str,
+    width: u32,
+    height: u32,
+    use_prime: bool,
+) -> Vec<String> {
+    let wm = normalize_desktop_wm(wm);
+    let mut cmd: Vec<String> = vec![
+        "env".to_string(),
+        "-u".to_string(),
+        "DISPLAY".to_string(),
+        "-u".to_string(),
+        "WAYLAND_DISPLAY".to_string(),
+        "XDG_SESSION_TYPE=wayland".to_string(),
+        "WLR_BACKENDS=headless".to_string(),
+        "WLR_RENDERER=pixman".to_string(),
+        "WLR_LIBINPUT_NO_DEVICES=1".to_string(),
+    ];
+    maybe_push_prime(&mut cmd, use_prime);
+    cmd.push("dbus-run-session".to_string());
+    match wm.as_str() {
+        DESKTOP_WM_SWAY => {
+            // Arch ships sway with cap_sys_nice, outside the Docker bounding set.
+            // Execute a private, unprivileged copy without granting new capabilities.
+            cmd.extend([
+                "sh".into(),
+                "-ec".into(),
+                r#"
+                install -d -m700 "$HOME/.cache/archboat"
+                bin=$(mktemp -d "$HOME/.cache/archboat/sway.XXXXXX")
+                install -m700 /usr/bin/sway "$bin/sway"
+                "$bin/sway" &
+                pid=$!
+                trap 'kill "$pid" 2>/dev/null || true' TERM INT
+                wait "$pid" || true
+                rm -f "$bin/sway"
+                rmdir "$bin"
+            "#
+                .into(),
+            ]);
+        }
+        DESKTOP_WM_HYPRLAND => {
+            cmd.extend([
+                "sh".into(),
+                "-ec".into(),
+                include_str!("hyprland-session.sh").into(),
+                "archboat".into(),
+                width.to_string(),
+                height.to_string(),
+            ]);
+        }
+        _ => {
+            cmd.push("sh".to_string());
+            cmd.push("-c".to_string());
+            cmd.push("echo unsupported wayland wm >&2; exit 2".to_string());
+        }
+    }
+    cmd
+}
+
+/// Command to discover the compositor Wayland socket name inside the container runtime dir.
+/// Prints the socket basename (e.g. wayland-1) or exits nonzero.
+pub fn build_find_wayland_socket_cmd() -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"for s in "$XDG_RUNTIME_DIR"/wayland-*; do
+            [ -S "$s" ] || continue
+            [ "$s" != /tmp/runtime/wayland-0 ] || continue
+            basename "$s"
+            exit 0
+        done
+        exit 1"#
+            .to_string(),
+    ]
+}
+
+pub fn build_sway_output_cmd(width: u32, height: u32) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-ec".to_string(),
+        r#"for sock in "$XDG_RUNTIME_DIR"/sway-ipc.*.sock; do
+             if [ -S "$sock" ]; then exec swaymsg -s "$sock" "$@"; fi
+        done
+        exit 1"#
+            .into(),
+        "archboat".into(),
+        "output".to_string(),
+        "HEADLESS-1".to_string(),
+        "resolution".to_string(),
+        format!("{width}x{height}"),
+    ]
+}
+
+pub fn build_hyprland_monitor_cmd(width: u32, height: u32) -> Vec<String> {
+    vec![
+        "hyprctl".into(),
+        "--instance".into(),
+        "0".into(),
+        "eval".into(),
+        format!(
+            r#"hl.monitor({{output="WAYLAND-1",mode="{width}x{height}@60",position="auto",scale=1}})"#
+        ),
+    ]
+}
+
+/// Build the wayvnc launch command (Arch wayvnc): `wayvnc unix:<socket-path>`.
+/// WAYLAND_DISPLAY must be set in the environment by the caller.
+pub fn build_wayvnc_launch_cmd() -> Vec<String> {
+    let script = format!(
+        "umask 077; rm -f {sock}; exec wayvnc unix:{sock}",
+        sock = CONTAINER_VNC_SOCKET
+    );
+    vec!["sh".to_string(), "-c".to_string(), script]
+}
+
+/// Build a custom desktop launch command. Uses cfg.desktop.custom_command; if empty returns error.
+pub fn build_custom_launch_cmd(cfg: &Config) -> Result<Vec<String>> {
+    let cmd = desktop_custom_command(cfg);
+    if cmd.is_empty() {
+        return Err(ArchBoatError::Environment(
+            "desktop.wm is 'custom' but desktop.custom_command is empty".to_string(),
+        ));
+    }
+    Ok(cmd)
 }
 
 /// Build `xrandr --fb <W>x<H>` arguments for live resolution updates.
@@ -208,6 +537,43 @@ pub fn build_desktop_exec_args(
     args
 }
 
+/// Build `docker exec` args for headless Wayland sessions (no host DISPLAY/WAYLAND_DISPLAY).
+pub fn build_wayland_exec_args(
+    container_name: &str,
+    uid: u32,
+    gid: u32,
+    detached: bool,
+    wayland_display: Option<&str>,
+    cmd: &[String],
+) -> Vec<String> {
+    let mut args = vec!["exec".to_string()];
+    if detached {
+        args.push("-d".to_string());
+    }
+    args.push("--user".to_string());
+    args.push(format!("{uid}:{gid}"));
+    args.push("-e".to_string());
+    args.push("XDG_RUNTIME_DIR=/tmp/runtime".to_string());
+    args.push("-e".to_string());
+    args.push("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native".to_string());
+    args.push("-e".to_string());
+    args.push("XDG_SESSION_TYPE=wayland".to_string());
+    if let Some(name) = wayland_display {
+        args.push("-e".to_string());
+        args.push(format!("WAYLAND_DISPLAY={name}"));
+    } else {
+        // Ensure we never leak host WAYLAND_DISPLAY into compositor startup.
+        args.push("-e".to_string());
+        args.push("WAYLAND_DISPLAY=".to_string());
+    }
+    // No DISPLAY; XWayland can be used by apps later but compositor starts headless.
+    args.push("-e".to_string());
+    args.push("DISPLAY=".to_string());
+    args.push(container_name.to_string());
+    args.extend(cmd.iter().cloned());
+    args
+}
+
 /// Parse `OpenGL renderer string:` from `glxinfo -B` output.
 pub fn parse_glxinfo_renderer(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
@@ -227,13 +593,14 @@ fn docker_exec_dev_status(
     cmd: &[String],
 ) -> Result<(i32, String)> {
     let args = build_desktop_exec_args(container_name, uid, gid, false, with_display, cmd);
-    let output = Command::new("docker")
-        .args(&args)
-        .output()
-        .map_err(|e| ArchBoatError::DockerCommand {
-            command: format!("docker {}", args.join(" ")),
-            message: e.to_string(),
-        })?;
+    let output =
+        Command::new("docker")
+            .args(&args)
+            .output()
+            .map_err(|e| ArchBoatError::DockerCommand {
+                command: format!("docker {}", args.join(" ")),
+                message: e.to_string(),
+            })?;
     let code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     Ok((code, stdout))
@@ -249,22 +616,64 @@ fn is_xvnc_running(container_name: &str, uid: u32, gid: u32) -> Result<bool> {
     Ok(code == 0)
 }
 
+fn is_process_running(container_name: &str, uid: u32, gid: u32, name: &str) -> Result<bool> {
+    let cmd = vec!["pgrep".to_string(), "-x".to_string(), name.to_string()];
+    let (code, _) = docker_exec_dev_status(container_name, uid, gid, false, &cmd)?;
+    Ok(code == 0)
+}
+
+fn is_any_session_running(container_name: &str, uid: u32, gid: u32, wm: &str) -> Result<bool> {
+    if is_wayland_wm(wm) {
+        return Ok(is_process_running(container_name, uid, gid, "wayvnc")?
+            && is_session_client_running(container_name, uid, gid, wm)?);
+    }
+    if !is_xvnc_running(container_name, uid, gid)? {
+        return Ok(false);
+    }
+    if wm == "custom" {
+        return Ok(true);
+    }
+    if !is_session_client_running(container_name, uid, gid, wm)? {
+        return Ok(false);
+    }
+    if wm == "xfce4" {
+        let probe = [
+            "sh",
+            "-c",
+            "pgrep -x xfwm4 >/dev/null && xprop -root _NET_CLIENT_LIST | grep -q '0x[1-9a-f]'",
+        ]
+        .map(String::from);
+        return Ok(docker_exec_dev_status(container_name, uid, gid, true, &probe)?.0 == 0);
+    }
+    Ok(true)
+}
+
+fn is_session_client_running(container_name: &str, uid: u32, gid: u32, wm: &str) -> Result<bool> {
+    let names = session_process_names(wm);
+    if names.is_empty() {
+        return Ok(false);
+    }
+    for name in names {
+        if is_process_running(container_name, uid, gid, name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn is_container_socket(container_name: &str, uid: u32, gid: u32, path: &str) -> Result<bool> {
     let cmd = vec!["test".to_string(), "-S".to_string(), path.to_string()];
     let (code, _) = docker_exec_dev_status(container_name, uid, gid, false, &cmd)?;
     Ok(code == 0)
 }
 
-/// Install the TigerVNC + XFCE4 desktop packages inside the container and enable desktop mode.
+/// Install the desktop packages for the configured WM inside the container and enable desktop mode.
 pub fn install_desktop(paths: &Paths, cfg: &mut Config) -> Result<()> {
     crate::packages::ensure_packages_mutable(cfg)?;
     start(paths, cfg, &StartOptions::default())?;
     check_free_disk_gate(&docker_root_dir(), EST_PACKAGE_OP_BYTES)?;
 
-    let pkgs: Vec<String> = DESKTOP_XFCE_PACKAGES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let pkgs = desktop_packages_for_config(cfg);
     let pacman_args = build_pacman_install_args(&pkgs)?;
 
     let mut exec_args = vec!["exec".to_string(), cfg.container_name.clone()];
@@ -278,7 +687,7 @@ pub fn install_desktop(paths: &Paths, cfg: &mut Config) -> Result<()> {
     }
 
     let manifest = PackagesManifest {
-        pacman: pkgs,
+        pacman: pkgs.clone(),
         aur: Vec::new(),
     };
     manifest.save(&paths.desktop_packages_file)?;
@@ -287,10 +696,15 @@ pub fn install_desktop(paths: &Paths, cfg: &mut Config) -> Result<()> {
     cfg.desktop.enabled = true;
     cfg.save(&paths.config_file)?;
 
+    let wm = desktop_wm(cfg);
     let _ = append_log(
         &paths.logs_dir,
         "INFO",
-        "Installed XFCE4 + TigerVNC desktop environment and enabled desktop mode",
+        &format!(
+            "Installed desktop environment (wm={}, {} package(s)) and enabled desktop mode",
+            wm,
+            pkgs.len()
+        ),
     );
     Ok(())
 }
@@ -360,13 +774,61 @@ pub fn restore_desktop_packages(paths: &Paths, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Start `Xvnc :99` and `dbus-run-session startxfce4` inside the container.
+fn wait_for_container_socket(
+    container_name: &str,
+    uid: u32,
+    gid: u32,
+    path: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_container_socket(container_name, uid, gid, path)? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(ArchBoatError::Environment(format!(
+                "Timed out waiting for socket '{path}'"
+            )));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_wayland_socket(
+    container_name: &str,
+    uid: u32,
+    gid: u32,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    let find_cmd = build_find_wayland_socket_cmd();
+    loop {
+        let args = build_wayland_exec_args(container_name, uid, gid, false, None, &find_cmd);
+        if let Ok(out) = DockerCli::run_capture(&args) {
+            let name = out.trim().lines().last().unwrap_or("").trim().to_string();
+            if !name.is_empty() && name.starts_with("wayland-") && !name.ends_with(".lock") {
+                return Ok(name);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(ArchBoatError::Environment(
+                "Timed out waiting for headless Wayland compositor socket in /tmp/runtime"
+                    .to_string(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Start the configured desktop session inside the container.
 pub fn start_desktop(paths: &Paths, cfg: &Config) -> Result<()> {
     let (w, h) = validate_resolution(&cfg.desktop.resolution)?;
     ensure_desktop_dir(&paths.desktop_dir)?;
     start(paths, cfg, &StartOptions::default())?;
 
     let (uid, gid) = current_uid_gid();
+    let wm = desktop_wm(cfg);
 
     // Ensure /tmp/runtime/desktop exists inside container with mode 0700.
     let mkdir_cmd = vec![
@@ -383,6 +845,33 @@ pub fn start_desktop(paths: &Paths, cfg: &Config) -> Result<()> {
         &mkdir_cmd,
     ))?;
 
+    if is_wayland_wm(&wm) {
+        start_wayland_desktop(cfg, &wm, uid, gid, w, h)?;
+    } else {
+        start_x11_desktop(cfg, &wm, uid, gid, w, h)?;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !is_any_session_running(&cfg.container_name, uid, gid, &wm)?
+        || !is_live_unix_socket(&paths.desktop_dir.join("vnc.sock"))
+    {
+        if Instant::now() >= deadline {
+            return Err(ArchBoatError::Environment(format!("{wm} did not become ready. Check installed packages, desktop settings and the private display socket.")));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let _ = append_log(
+        &paths.logs_dir,
+        "INFO",
+        &format!(
+            "Started desktop session (wm={}, {}x{}, prime={})",
+            wm, w, h, cfg.desktop.use_prime
+        ),
+    );
+    Ok(())
+}
+
+fn start_x11_desktop(cfg: &Config, wm: &str, uid: u32, gid: u32, w: u32, h: u32) -> Result<()> {
     if !is_xvnc_running(&cfg.container_name, uid, gid)? {
         // Clear stale locks/sockets before starting Xvnc :99.
         let cleanup_cmd = vec![
@@ -411,18 +900,13 @@ pub fn start_desktop(paths: &Paths, cfg: &Config) -> Result<()> {
             &xvnc_cmd,
         ))?;
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if is_container_socket(&cfg.container_name, uid, gid, CONTAINER_VNC_SOCKET)? {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(ArchBoatError::Environment(format!(
-                    "Timed out waiting for Xvnc socket '{CONTAINER_VNC_SOCKET}'"
-                )));
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        wait_for_container_socket(
+            &cfg.container_name,
+            uid,
+            gid,
+            CONTAINER_VNC_SOCKET,
+            Duration::from_secs(5),
+        )?;
     }
 
     // Start vncconfig -nowin if present for clipboard sync.
@@ -440,58 +924,180 @@ pub fn start_desktop(paths: &Paths, cfg: &Config) -> Result<()> {
         &vncconfig_cmd,
     ));
 
-    // Start XFCE4 session if not already running.
-    let (xfce_code, _) = docker_exec_dev_status(
-        &cfg.container_name,
-        uid,
-        gid,
-        false,
-        &[
-            "pgrep".to_string(),
-            "-x".to_string(),
-            "xfce4-session".to_string(),
-        ],
-    )?;
-    if xfce_code != 0 {
-        let xfce_cmd = build_xfce_launch_cmd(cfg.desktop.use_prime);
+    // Start the session client if not already running.
+    if !is_session_client_running(&cfg.container_name, uid, gid, wm)? {
+        let launch_cmd = match normalize_desktop_wm(wm).as_str() {
+            DESKTOP_WM_XFCE4 => build_xfce_launch_cmd(cfg.desktop.use_prime),
+            DESKTOP_WM_I3 | DESKTOP_WM_BSPWM | DESKTOP_WM_OPENBOX | DESKTOP_WM_AWESOME | DESKTOP_WM_FLUXBOX => {
+                build_x11_wm_launch_cmd(wm, cfg.desktop.use_prime)
+            }
+            DESKTOP_WM_CUSTOM => build_custom_launch_cmd(cfg)?,
+            _ => {
+                return Err(ArchBoatError::Environment(format!(
+                    "Unsupported desktop wm '{}'. Supported: xfce4,i3,bspwm,openbox,awesome,fluxbox,sway,hyprland,custom",
+                    wm
+                )))
+            }
+        };
         DockerCli::run_capture(&build_desktop_exec_args(
             &cfg.container_name,
             uid,
             gid,
             true,
             true,
-            &xfce_cmd,
+            &launch_cmd,
         ))?;
+        // Give XFCE a moment to map windows; xfwm4 sometimes needs an explicit start.
+        if normalize_desktop_wm(wm).as_str() == DESKTOP_WM_XFCE4 {
+            let ensure_wm = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "sleep 1; if ! pgrep -x xfwm4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1; then exec xfwm4 --replace; fi".to_string(),
+            ];
+            let _ = DockerCli::run_capture(&build_desktop_exec_args(
+                &cfg.container_name,
+                uid,
+                gid,
+                true,
+                true,
+                &ensure_wm,
+            ));
+        }
     }
 
-    let _ = append_log(
-        &paths.logs_dir,
-        "INFO",
-        &format!(
-            "Started XFCE4 desktop on {} ({}x{}, prime={})",
-            DESKTOP_DISPLAY, w, h, cfg.desktop.use_prime
-        ),
-    );
     Ok(())
 }
 
-/// Build the shell command to cleanly stop `xfce4-session` and `Xvnc :99` inside the container.
-pub fn build_stop_desktop_cmd() -> Vec<String> {
-    vec![
-        "sh".to_string(),
-        "-c".to_string(),
-        format!(
-            "pkill -TERM -x xfce4-session >/dev/null 2>&1 || true; \
-             pkill -TERM -x vncconfig >/dev/null 2>&1 || true; \
-             pkill -TERM -f '[X]vnc :99' >/dev/null 2>&1 || true; \
-             i=0; while [ $i -lt 20 ] && pgrep -f '[X]vnc :99' >/dev/null 2>&1; do sleep 0.1; i=$((i+1)); done; \
-             pkill -KILL -f '[X]vnc :99' >/dev/null 2>&1 || true; \
-             rm -f {CONTAINER_VNC_SOCKET} /tmp/.X99-lock /tmp/.X11-unix/X99"
-        ),
-    ]
+fn start_wayland_desktop(cfg: &Config, wm: &str, uid: u32, gid: u32, w: u32, h: u32) -> Result<()> {
+    if wm == "hyprland"
+        && cfg.mode == crate::security::OperatingMode::Isolated
+        && !cfg.desktop.render_node
+    {
+        return Err(ArchBoatError::Environment("Hyprland needs GPU access. Run archboat desktop wm hyprland --render-node and apply the change, or select Sway for software rendering.".into()));
+    }
+    // Start compositor if not running.
+    if !is_session_client_running(&cfg.container_name, uid, gid, wm)? {
+        // Clear stale vnc socket.
+        let cleanup_cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("rm -f {CONTAINER_VNC_SOCKET}"),
+        ];
+        let _ = DockerCli::run_capture(&build_wayland_exec_args(
+            &cfg.container_name,
+            uid,
+            gid,
+            false,
+            None,
+            &cleanup_cmd,
+        ));
+
+        let comp_cmd = match normalize_desktop_wm(wm).as_str() {
+            DESKTOP_WM_SWAY | DESKTOP_WM_HYPRLAND => {
+                build_wayland_wm_launch_cmd(wm, w, h, cfg.desktop.use_prime)
+            }
+            DESKTOP_WM_CUSTOM => build_custom_launch_cmd(cfg)?,
+            _ => {
+                return Err(ArchBoatError::Environment(format!(
+                    "Unsupported Wayland desktop wm '{}'. Supported: sway,hyprland,custom",
+                    wm
+                )))
+            }
+        };
+        DockerCli::run_capture(&build_wayland_exec_args(
+            &cfg.container_name,
+            uid,
+            gid,
+            true,
+            None,
+            &comp_cmd,
+        ))?;
+    }
+
+    let wayland_display =
+        wait_for_wayland_socket(&cfg.container_name, uid, gid, Duration::from_secs(10))?;
+
+    // Apply output size for known compositors (best effort).
+    match normalize_desktop_wm(wm).as_str() {
+        DESKTOP_WM_SWAY => {
+            let cmd = build_sway_output_cmd(w, h);
+            let _ = DockerCli::run_capture(&build_wayland_exec_args(
+                &cfg.container_name,
+                uid,
+                gid,
+                false,
+                Some(&wayland_display),
+                &cmd,
+            ));
+        }
+        DESKTOP_WM_HYPRLAND => {
+            let cmd = build_hyprland_monitor_cmd(w, h);
+            let _ = DockerCli::run_capture(&build_wayland_exec_args(
+                &cfg.container_name,
+                uid,
+                gid,
+                false,
+                Some(&wayland_display),
+                &cmd,
+            ));
+        }
+        _ => {}
+    }
+
+    // Start wayvnc bound to the compositor socket, serving the unix VNC socket.
+    if !is_process_running(&cfg.container_name, uid, gid, "wayvnc")? {
+        let wayvnc_cmd = build_wayvnc_launch_cmd();
+        DockerCli::run_capture(&build_wayland_exec_args(
+            &cfg.container_name,
+            uid,
+            gid,
+            true,
+            Some(&wayland_display),
+            &wayvnc_cmd,
+        ))?;
+        wait_for_container_socket(
+            &cfg.container_name,
+            uid,
+            gid,
+            CONTAINER_VNC_SOCKET,
+            Duration::from_secs(5),
+        )?;
+    }
+
+    Ok(())
 }
 
-/// Cleanly stop `xfce4-session` and `Xvnc :99` inside the container and remove stale sockets/locks.
+/// Build the shell command to cleanly stop desktop session processes inside the container.
+pub fn build_stop_desktop_cmd() -> Vec<String> {
+    let script = format!(
+        concat!(
+            "pkill -TERM -x xfce4-session >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x vncconfig >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x i3 >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x bspwm >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x sxhkd >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x openbox >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x openbox-session >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x awesome >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x fluxbox >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x startfluxbox >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x sway >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x Hyprland >/dev/null 2>&1 || true; ",
+            "pkill -TERM -x hyprland >/dev/null 2>&1 || true; ",
+
+            "pkill -TERM -x wayvnc >/dev/null 2>&1 || true; ",
+            "pkill -TERM -f '[X]vnc :99' >/dev/null 2>&1 || true; ",
+            "i=0; while [ $i -lt 20 ] && pgrep -f '[X]vnc :99' >/dev/null 2>&1; do sleep 0.1; i=$((i+1)); done; ",
+            "pkill -KILL -f '[X]vnc :99' >/dev/null 2>&1 || true; ",
+            "pkill -KILL -x wayvnc >/dev/null 2>&1 || true; ",
+            "rm -f {sock} /tmp/.X99-lock /tmp/.X11-unix/X99"
+        ),
+        sock = CONTAINER_VNC_SOCKET
+    );
+    vec!["sh".to_string(), "-c".to_string(), script]
+}
+
+/// Cleanly stop the desktop session inside the container and remove stale sockets/locks.
 pub fn stop_desktop(cfg: &Config) -> Result<()> {
     let Some(info) = inspect_container(&cfg.container_name)? else {
         return Ok(());
@@ -519,8 +1125,9 @@ pub fn restart_desktop(paths: &Paths, cfg: &Config) -> Result<()> {
     start_desktop(paths, cfg)
 }
 
-/// Query installation, Xvnc/XFCE4 runtime, socket, GPU renderer, and audio status.
+/// Query installation, runtime, socket, GPU renderer, and audio status.
 pub fn desktop_status(paths: &Paths, cfg: &Config) -> Result<DesktopStatus> {
+    let wm = desktop_wm(cfg);
     let installed = paths.desktop_packages_file.is_file();
     let host_sock = paths.desktop_dir.join("vnc.sock");
     let host_sock_live = is_live_unix_socket(&host_sock);
@@ -529,6 +1136,8 @@ pub fn desktop_status(paths: &Paths, cfg: &Config) -> Result<DesktopStatus> {
         .map(|info| info.running)
         .unwrap_or(false);
 
+    let backend = desktop_backend_name_for_wm(&wm);
+
     if !container_running {
         return Ok(DesktopStatus {
             installed,
@@ -536,24 +1145,26 @@ pub fn desktop_status(paths: &Paths, cfg: &Config) -> Result<DesktopStatus> {
             socket_ready: false,
             host_socket_path: None,
             resolution: cfg.desktop.resolution.clone(),
-            backend: DESKTOP_BACKEND_NAME.to_string(),
+            backend,
             gpu_renderer: None,
             audio_ready: false,
         });
     }
 
     let (uid, gid) = current_uid_gid();
-    let running = is_xvnc_running(&cfg.container_name, uid, gid).unwrap_or(false);
+    let running = is_any_session_running(&cfg.container_name, uid, gid, &wm).unwrap_or(false);
     let container_sock_ready =
         is_container_socket(&cfg.container_name, uid, gid, CONTAINER_VNC_SOCKET).unwrap_or(false);
-    let socket_ready = host_sock_live || container_sock_ready;
+    let socket_ready = host_sock_live && container_sock_ready;
+    let running = running && socket_ready;
+    let installed = installed || (cfg.desktop.enabled && running);
     let host_socket_path = if host_sock_live {
         Some(host_sock)
     } else {
         None
     };
 
-    let gpu_renderer = if running {
+    let gpu_renderer = if running && !is_wayland_wm(&wm) {
         let mut glx_cmd = Vec::new();
         if cfg.desktop.use_prime {
             glx_cmd.push("/usr/local/bin/prime".to_string());
@@ -582,13 +1193,13 @@ pub fn desktop_status(paths: &Paths, cfg: &Config) -> Result<DesktopStatus> {
         socket_ready,
         host_socket_path,
         resolution: cfg.desktop.resolution.clone(),
-        backend: DESKTOP_BACKEND_NAME.to_string(),
+        backend,
         gpu_renderer,
         audio_ready,
     })
 }
 
-/// Validate and persist a new desktop resolution, applying it live via `xrandr` if running.
+/// Validate and persist a new desktop resolution, applying it live when running.
 pub fn set_desktop_resolution(paths: &Paths, cfg: &mut Config, res: &str) -> Result<()> {
     let (w, h) = validate_resolution(res)?;
     let normalized = format!("{w}x{h}");
@@ -598,16 +1209,53 @@ pub fn set_desktop_resolution(paths: &Paths, cfg: &mut Config, res: &str) -> Res
     if let Some(info) = inspect_container(&cfg.container_name)? {
         if info.running {
             let (uid, gid) = current_uid_gid();
-            if is_xvnc_running(&cfg.container_name, uid, gid)? {
-                let xrandr_cmd = build_xrandr_resize_cmd(w, h);
-                DockerCli::run_capture(&build_desktop_exec_args(
-                    &cfg.container_name,
-                    uid,
-                    gid,
-                    false,
-                    true,
-                    &xrandr_cmd,
-                ))?;
+            let wm = desktop_wm(cfg);
+            if is_any_session_running(&cfg.container_name, uid, gid, &wm)? {
+                if is_wayland_wm(&wm) {
+                    // Best-effort: apply output resize for known compositors.
+                    if let Ok(wayland_display) = wait_for_wayland_socket(
+                        &cfg.container_name,
+                        uid,
+                        gid,
+                        Duration::from_secs(2),
+                    ) {
+                        match normalize_desktop_wm(&wm).as_str() {
+                            DESKTOP_WM_SWAY => {
+                                let cmd = build_sway_output_cmd(w, h);
+                                let _ = DockerCli::run_capture(&build_wayland_exec_args(
+                                    &cfg.container_name,
+                                    uid,
+                                    gid,
+                                    false,
+                                    Some(&wayland_display),
+                                    &cmd,
+                                ));
+                            }
+                            DESKTOP_WM_HYPRLAND => {
+                                let cmd = build_hyprland_monitor_cmd(w, h);
+                                let _ = DockerCli::run_capture(&build_wayland_exec_args(
+                                    &cfg.container_name,
+                                    uid,
+                                    gid,
+                                    false,
+                                    Some(&wayland_display),
+                                    &cmd,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if is_xvnc_running(&cfg.container_name, uid, gid)? {
+                    let xrandr_cmd = build_xrandr_resize_cmd(w, h);
+                    DockerCli::run_capture(&build_desktop_exec_args(
+                        &cfg.container_name,
+                        uid,
+                        gid,
+                        false,
+                        true,
+                        &xrandr_cmd,
+                    ))?;
+                }
             }
         }
     }
@@ -828,5 +1476,70 @@ OpenGL core profile version string: 4.6
         let err = install_desktop(&paths, &mut cfg).unwrap_err();
         assert!(err.to_string().contains("Hardened mode"));
         assert!(!cfg.desktop.enabled);
+    }
+
+    #[test]
+    fn test_wm_preset_packages_and_backend() {
+        let mut cfg = Config::default();
+        cfg.desktop.wm = "i3".into();
+        let pkgs = desktop_packages_for_config(&cfg);
+        assert!(pkgs.contains(&"tigervnc".to_string()));
+        assert!(pkgs.contains(&"i3-wm".to_string()));
+        assert_eq!(desktop_backend_name_for_wm("i3"), "TigerVNC Xvnc + i3");
+
+        cfg.desktop.wm = "openbox".into();
+        let pkgs = desktop_packages_for_config(&cfg);
+        assert!(pkgs.contains(&"openbox".to_string()));
+        assert!(!pkgs.iter().any(|p| p == "obconf"));
+
+        cfg.desktop.wm = "sway".into();
+        let pkgs = desktop_packages_for_config(&cfg);
+        assert!(pkgs.contains(&"wayvnc".to_string()));
+        assert!(pkgs.contains(&"sway".to_string()));
+        assert!(is_wayland_wm(&cfg.desktop.wm));
+
+        cfg.desktop.wm = "hyprland".into();
+        let pkgs = desktop_packages_for_config(&cfg);
+        assert!(pkgs.contains(&"hyprland".to_string()));
+        assert!(is_wayland_wm("hyprland"));
+    }
+
+    #[test]
+    fn test_custom_packages_and_command() {
+        let mut cfg = Config::default();
+        cfg.desktop.wm = "custom".into();
+        cfg.desktop.custom_packages = vec!["htop".into(), "i3-wm".into()];
+        cfg.desktop.custom_command = vec!["dbus-run-session".into(), "i3".into()];
+        let pkgs = desktop_packages_for_config(&cfg);
+        assert!(pkgs.contains(&"htop".to_string()));
+        assert!(pkgs.contains(&"i3-wm".to_string()));
+        let cmd = build_custom_launch_cmd(&cfg).unwrap();
+        assert_eq!(cmd, vec!["dbus-run-session", "i3"]);
+    }
+
+    #[test]
+    fn test_wayvnc_command_is_arch_unix_socket_form() {
+        let cmd = build_wayvnc_launch_cmd();
+        assert_eq!(cmd[0], "sh");
+        assert!(cmd[2].contains("exec wayvnc unix:/tmp/runtime/desktop/vnc.sock"));
+        assert!(!cmd[2].contains("--socket"));
+        assert!(!cmd[2].contains("--unix-socket"));
+        assert!(!cmd[2].contains("5900"));
+    }
+
+    #[test]
+    fn test_wayland_exec_args_unset_display_and_set_wayland_display() {
+        let cmd = vec![
+            "wayvnc".to_string(),
+            "unix:/tmp/runtime/desktop/vnc.sock".to_string(),
+        ];
+        let args = build_wayland_exec_args("archboat", 1000, 1000, true, Some("wayland-1"), &cmd);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-e", "WAYLAND_DISPLAY=wayland-1"]));
+        assert!(args.windows(2).any(|w| w == ["-e", "DISPLAY="]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-e", "XDG_SESSION_TYPE=wayland"]));
     }
 }

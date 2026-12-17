@@ -511,7 +511,7 @@ pub fn build_container_proxy_forwarder_cmd() -> Vec<String> {
         "sh".to_string(),
         "-c".to_string(),
         format!(
-            "if command -v socat >/dev/null 2>&1 && ! pgrep -f '[s]ocat TCP-LISTEN:{port}' >/dev/null 2>&1; \
+            "if command -v socat >/dev/null 2>&1 && ! pgrep -f '^socat TCP-LISTEN:{port}' >/dev/null 2>&1; \
              then exec socat TCP-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:{socket}; elif ! command -v socat >/dev/null; then exec python3 -c '{fallback}'; fi",
             fallback = include_str!("proxy_forwarder.py"),
             port = CONTAINER_PROXY_PORT,
@@ -712,7 +712,7 @@ mod tests {
 
         let script = &cmd[2];
         assert!(script.contains("command -v socat"));
-        assert!(script.contains("pgrep -f '[s]ocat TCP-LISTEN:8118'"));
+        assert!(script.contains("pgrep -f '^socat TCP-LISTEN:8118'"));
         assert!(!script.contains("pgrep -f 'socat"));
         assert!(script.contains("TCP-LISTEN:8118,bind=127.0.0.1,reuseaddr,fork"));
         assert!(script.contains("UNIX-CONNECT:/tmp/runtime/proxy/egress.sock"));

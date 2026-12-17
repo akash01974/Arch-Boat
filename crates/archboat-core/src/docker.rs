@@ -309,6 +309,9 @@ pub fn compute_config_hash(
             );
         }
     }
+    if cfg.mode == OperatingMode::Isolated && cfg.desktop.render_node {
+        hasher.update(b"renderD128=1;");
+    }
     if cfg.desktop.enabled {
         hasher.update(b"desktop=1;");
     }
@@ -441,6 +444,9 @@ pub fn build_run_args_with_security(
     for key in ["HTTP_PROXY","HTTPS_PROXY","http_proxy","https_proxy","NO_PROXY","no_proxy"] {
         let value = if !proxy { "" } else if key.eq_ignore_ascii_case("no_proxy") { "localhost,127.0.0.1" } else { crate::sandbox_proxy::CONTAINER_PROXY_URL };
         args.extend(["-e".into(),format!("{key}={value}")]);
+    }
+    if isolated && spec.config.desktop.render_node {
+        args.extend(["--device".into(), "/dev/dri/renderD128:/dev/dri/renderD128:rw".into()]);
     }
     let allow_gpu = !hardened || !isolated && spec.config.sandbox.allow_gpu;
     let allow_wayland = !hardened || !isolated && spec.config.sandbox.allow_wayland;

@@ -93,13 +93,31 @@
   let clipboardSendText = $state('');
   let clipboardReceivedText = $state('');
 
+  let wm = $state('xfce4');
+  let renderNode = $state(false);
+  let customPackages = $state('');
+  let customCommand = $state('[]');
+
+  async function installSelected() {
+    const cfg = await api.getConfig();
+    cfg.desktop.wm = wm;
+    cfg.desktop.render_node = wm === 'hyprland' && renderNode;
+    if (wm === 'custom') {
+      const argv = JSON.parse(customCommand);
+      if (!Array.isArray(argv) || !argv.length || !argv.every(a => typeof a === 'string') || !argv[0] || argv[0].startsWith('-')) {
+        throw new Error('Enter a JSON array with the executable and its arguments.');
+      }
+      cfg.desktop.custom_command = argv;
+      cfg.desktop.custom_packages = customPackages.trim().split(/[,\s]+/);
+    }
+    await api.saveConfig(cfg);
+    await api.desktopInstall();
+  }
+
   let screenEl: HTMLDivElement | null = null;
-  let viewportWrapEl: HTMLDivElement | null = null;
   let toolbarEl: HTMLDivElement | null = null;
   let rfb: RFB | null = null;
   let transport: TauriChannelTransport | null = null;
-  let resizeObserver: ResizeObserver | null = null;
-  let resizeTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Monotonic guard: a newer connect/disconnect invalidates in-flight connectDisplay runs.
   let connectSeq = 0;
@@ -143,7 +161,7 @@
   function applyResizePolicy() {
     if (!rfb) return;
     rfb.scaleViewport = true;
-    rfb.resizeSession = selectedResolution === 'auto';
+    rfb.resizeSession = false;
   }
 
   function releaseInput() {
@@ -198,7 +216,7 @@
 
       const client = new RFB(screenEl, chan, { shared: true });
       client.scaleViewport = true;
-      client.resizeSession = selectedResolution === 'auto';
+      client.resizeSession = false;
       client.focusOnClick = true;
       client.background = '#0a0e12';
 
@@ -280,24 +298,11 @@
   async function onResolutionChange() {
     applyResizePolicy();
     if (!selectedResolution || selectedResolution === 'auto') {
-      scheduleViewportSync();
       return;
     }
     await runDesktopAction(`Resolution set to ${selectedResolution}`, () =>
       api.desktopSetResolution(selectedResolution),
     );
-  }
-
-  function scheduleViewportSync() {
-    if (!connected || !viewportWrapEl || selectedResolution !== 'auto') return;
-    if (resizeTimer) clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      if (!rfb || !connected || !viewportWrapEl || selectedResolution !== 'auto') return;
-      rfb.scaleViewport = true;
-      rfb.resizeSession = true;
-      // Trigger window resize event for noVNC's internal SetDesktopSize observer
-      window.dispatchEvent(new Event('resize'));
-    }, 220);
   }
 
   async function togglePrime() {
@@ -329,7 +334,6 @@
       const actual = await api.desktopSetFullscreen(next);
       isFullscreen = actual;
       onFullscreenChange?.(actual);
-      scheduleViewportSync();
     } catch (e) {
       error = `Fullscreen failed: ${String(e)}`;
     }
@@ -358,11 +362,11 @@
     isFullscreen = await api.desktopIsFullscreen().catch(() => false);
     onFullscreenChange?.(isFullscreen);
 
-    if (viewportWrapEl) {
-      resizeObserver = new ResizeObserver(() => scheduleViewportSync());
-      resizeObserver.observe(viewportWrapEl);
-    }
-
+    const { desktop } = await api.getConfig();
+    wm = desktop.wm;
+    renderNode = desktop.render_node;
+    customPackages = desktop.custom_packages.join(' ');
+    customCommand = JSON.stringify(desktop.custom_command);
     const s = await refreshStatus();
     if (s && !s.installed) {
       showDetails = true;
@@ -375,8 +379,6 @@
 
   onDestroy(() => {
     window.removeEventListener('keydown', handleWindowKeydown, { capture: true });
-    if (resizeTimer) clearTimeout(resizeTimer);
-    resizeObserver?.disconnect();
     if (isFullscreen) {
       void api.desktopSetFullscreen(false).catch(() => {});
       onFullscreenChange?.(false);
@@ -462,15 +464,28 @@
     <div class="card" style="padding: 10px 12px; margin: 6px 0;">
       <div class="between" style="flex-wrap: wrap; gap: 10px;">
         <div class="row" style="gap: 8px;">
-          {#if !status?.installed}
+          <select aria-label="Window manager" bind:value={wm} disabled={busy || status?.running}>
+            {#each ['xfce4','i3','openbox','bspwm','awesome','fluxbox','sway','hyprland','custom'] as name}
+              <option value={name}>{name}</option>
+            {/each}
+          </select>
+          {#if wm === 'hyprland'}
+            <label><input type="checkbox" bind:checked={renderNode} /> Allow GPU render node in Isolated mode (required by Hyprland)</label>
+          {/if}
+          {#if wm === 'custom'}
+            <input aria-label="WM packages" placeholder="Packages" bind:value={customPackages} />
+            <input aria-label="Startup argument array" placeholder='["mywm"]' bind:value={customCommand} />
+          {/if}
+          {#if !status?.running}
             <button
               class="primary"
               disabled={busy}
-              onclick={() => runDesktopAction('Install Desktop', () => api.desktopInstall())}
+              onclick={() => runDesktopAction('Install Desktop', installSelected)}
             >
-              Install Desktop (XFCE4)
+              Install {wm}
             </button>
-          {:else}
+          {/if}
+          {#if status?.installed}
             <button
               class="primary"
               disabled={busy || status.running}
@@ -529,7 +544,6 @@
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    bind:this={viewportWrapEl}
     class="desktop-viewport"
     class:captured={inputCaptured}
     onmousedown={() => {
@@ -540,8 +554,8 @@
       <div class="desktop-placeholder">
         <p class="muted" style="margin: 0 0 10px;">
           {status?.installed
-            ? 'Click "Open / Connect" to start and view the XFCE4 desktop.'
-            : 'Install the XFCE4 desktop environment inside the container first.'}
+            ? 'Click "Open / Connect" to start and view the selected desktop.'
+            : 'Install the selected desktop environment inside the container first.'}
         </p>
         {#if status?.installed}
           <button class="primary" onclick={connectDisplay} disabled={busy}>

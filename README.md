@@ -74,7 +74,32 @@ archboat sandbox disable           # returns to Normal Mode
 
 > **Threat Model & Known Limitations:** Docker container isolation reduces accidental host damage and blocks direct host filesystem/network access in Hardened Mode, **but it is not a VM or full security boundary**. Kernel vulnerabilities, container runtime bugs, and shared desktop sockets (Wayland, X11/XWayland, PipeWire, `/dev/dri`, NVIDIA device nodes) increase the host attack surface. Never run `archboat` if you require VM-grade isolation against hostile kernel/GUI exploits.
 
-## Full Desktop Display Mode (XFCE4)
+## Private desktop sessions
+
+Select a preset before installing. XFCE is the default. The other X11 choices
+are i3, bspwm, openbox, awesome and fluxbox. Sway uses software rendering.
+Hyprland uses a virtual KWin output and needs a compatible GPU render node.
+In Isolated mode, the explicit `--render-node` option grants the container
+access to `/dev/dri/renderD128`. This increases access to the GPU driver.
+Both Wayland sessions use wayvnc over a private Unix socket. Desktop configs
+live under `/home/dev/.config` on the persistent Docker volume.
+
+```sh
+archboat desktop stop
+archboat desktop wm sway
+# Or choose one of the following instead
+# archboat desktop wm hyprland --render-node
+# archboat desktop wm custom --packages openbox,xterm -- openbox-session
+archboat start --restart-if-stale
+archboat desktop install
+archboat desktop start
+```
+
+Confirm recreation when prompted after installing the desktop. In the GUI,
+use Settings → Apply & Recreate after changing mounts. Stop a running session
+before changing window managers. Switching presets preserves dotfiles.
+
+### XFCE4 example
 
 - **Architecture:** Runs TigerVNC (`Xvnc :99`) + `dbus-run-session startxfce4` inside the container over a private Unix domain socket (`/tmp/runtime/desktop/vnc.sock`, permissions `0600` inside a `0700` host directory) bridged through a Tauri 2 IPC `Channel` to `@novnc/novnc` in `archboat-gui`—with zero host TCP/VNC ports exposed.
 - **Modularity & Manifest:** Desktop packages (`tigervnc`, `xfce4-session`, `xfwm4`, `xfce4-panel`, `xfdesktop`, `xfce4-settings`, `xfce4-terminal`, `thunar`, `noto-fonts`, `xclip`, `xorg-xrandr`, `socat`, `dbus`, `adwaita-icon-theme`) are tracked separately in `~/.config/archboat/desktop-packages.toml` so base container installs remain minimal and desktop mode can be installed, restored, or uninstalled independently.
@@ -94,7 +119,7 @@ archboat desktop uninstall            # disable desktop mode and remove desktop-
 
 - **Troubleshooting (Desktop Mode):**
   - **Stale Xvfb/Xvnc lock or socket:** `archboat desktop start` and `archboat desktop stop` automatically clear stale `/tmp/.X99-lock`, `/tmp/.X11-unix/X99`, and `vnc.sock`. If the session still fails to bind, run `archboat desktop restart` or check `archboat logs`.
-  - **Resolution resize:** Run `archboat desktop resolution <W>x<H>` (or resize inside `archboat-gui` with `AcceptSetDesktopSize=1`); `xrandr --fb <W>x<H>` updates running sessions live.
+  - **Resolution resize:** Run `archboat desktop resolution <W>x<H>` (the viewer scales locally by default); `xrandr --fb <W>x<H>` updates running sessions live.
   - **Viewer reconnect:** If `archboat-gui --desktop` disconnects after a container or session restart, verify `archboat desktop status` shows `socket_ready` and reconnect from the GUI or re-run `archboat desktop open`.
 
 ## Building & Installing the Arch Package
@@ -144,7 +169,7 @@ Run `archboat sandbox isolate` to save the Isolated preset. Apply it with
 `archboat start --restart-if-stale` (closes running programs) or use
 `archboat create` for a new container. The writable layer supports sudo and
 pacman. Isolated mode skips shared folders, host display and audio sockets,
-and GPU devices. It keeps the configured Docker home volume and installed
+and GPU devices by default. It keeps the configured Docker home volume and installed
 software across ordinary reconciliation. Use a separate container and volume
 for untrusted work. Switching back to Normal gives programs and dotfiles in
 that environment access to Normal mode integrations. Docker shares the host

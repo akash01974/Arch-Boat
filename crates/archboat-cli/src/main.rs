@@ -118,7 +118,7 @@ enum Commands {
         #[command(subcommand)]
         action: SandboxAction,
     },
-    /// Manage the persistent XFCE4 + TigerVNC virtual desktop session
+    /// Manage the private virtual desktop session
     Desktop {
         #[command(subcommand)]
         action: DesktopAction,
@@ -237,9 +237,21 @@ enum NetAction {
 
 #[derive(Debug, Subcommand)]
 enum DesktopAction {
-    /// Install XFCE4 + TigerVNC desktop packages inside the container
+    /// Select a desktop. For custom X11, pass --packages a,b -- command args
+    Wm {
+        /// Allow the isolated container to use /dev/dri/renderD128 for nested Hyprland
+        #[arg(long)]
+        render_node: bool,
+        #[arg(value_parser = ["xfce4","i3","openbox","bspwm","awesome","fluxbox","sway","hyprland","custom"])]
+        name: String,
+        #[arg(long, value_delimiter=',')]
+        packages: Vec<String>,
+        #[arg(last=true)]
+        command: Vec<String>,
+    },
+    /// Install selected desktop packages inside the container
     Install,
-    /// Start the virtual desktop session (Xvnc :99 + XFCE4)
+    /// Start the selected desktop session
     Start,
     /// Stop the virtual desktop session
     Stop,
@@ -1002,10 +1014,26 @@ fn handle_sandbox_action(paths: &Paths, cfg: &mut Config, action: SandboxAction)
 
 fn handle_desktop_action(paths: &Paths, cfg: &mut Config, action: DesktopAction) -> ExitCode {
     match action {
+        DesktopAction::Wm { name, packages, command, render_node } => {
+            if name == "custom" && (command.first().is_none_or(|c| c.is_empty() || c.starts_with('-')) || packages::validate_pkg_names(&packages).is_err()) {
+                eprintln!("Use desktop wm custom --packages pkg1,pkg2 -- executable [args...]");
+                return ExitCode::FAILURE;
+            }
+            cfg.desktop.wm = name;
+            cfg.desktop.render_node = render_node;
+            cfg.desktop.custom_packages = packages;
+            cfg.desktop.custom_command = command;
+            if let Err(e) = cfg.save(&paths.config_file) {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+            println!("Selected {}. Run archboat desktop install, then desktop start.",cfg.desktop.wm);
+            ExitCode::SUCCESS
+        }
         DesktopAction::Install => match desktop_session::install_desktop(paths, cfg) {
             Ok(()) => {
                 println!(
-                    "Installed XFCE4 + TigerVNC desktop environment (resolution={}).",
+                    "Installed desktop environment (resolution={}).",
                     cfg.desktop.resolution
                 );
                 ExitCode::SUCCESS
@@ -1015,11 +1043,21 @@ fn handle_desktop_action(paths: &Paths, cfg: &mut Config, action: DesktopAction)
                 ExitCode::FAILURE
             }
         },
-        DesktopAction::Start => match desktop_session::start_desktop(paths, cfg) {
+        DesktopAction::Start => match desktop_session::start_desktop(paths, cfg).or_else(|err| {
+            if let ArchBoatError::ConfirmationRequired(_, ref message) = err {
+                eprintln!("{message}");
+                if prompt_line("Restart container and start desktop? [y/N]: ")
+                    .is_some_and(|s| matches!(s.to_lowercase().as_str(), "y" | "yes")) {
+                    lifecycle::start(paths, cfg, &StartOptions { restart_if_stale: true, ..Default::default() })?;
+                    return desktop_session::start_desktop(paths, cfg);
+                }
+            }
+            Err(err)
+        }) {
             Ok(()) => {
                 println!(
                     "Desktop session started ({}, resolution={}).",
-                    desktop_session::DESKTOP_DISPLAY,
+                    cfg.desktop.wm,
                     cfg.desktop.resolution
                 );
                 ExitCode::SUCCESS
@@ -1043,7 +1081,7 @@ fn handle_desktop_action(paths: &Paths, cfg: &mut Config, action: DesktopAction)
             Ok(()) => {
                 println!(
                     "Desktop session restarted ({}, resolution={}).",
-                    desktop_session::DESKTOP_DISPLAY,
+                    cfg.desktop.wm,
                     cfg.desktop.resolution
                 );
                 ExitCode::SUCCESS
