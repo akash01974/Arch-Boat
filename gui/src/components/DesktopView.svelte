@@ -51,7 +51,6 @@
   let desktopTitle = $state('');
   let isFullscreen = $state(false);
   let toolbarOpen = $state(false);
-  let toolbarTimer: ReturnType<typeof setTimeout> | undefined;
   const overlay = $derived(isFullscreen && connected);
 
   async function syncPassthrough() {
@@ -80,22 +79,13 @@
   }
 
   function revealToolbar() {
-    clearTimeout(toolbarTimer);
     toolbarOpen = true;
     if (passthroughAvailable) void syncPassthrough();
   }
 
   function hideToolbar() {
-    clearTimeout(toolbarTimer);
     toolbarOpen = false;
     showClipboard = false;
-  }
-
-  function scheduleHide() {
-    clearTimeout(toolbarTimer);
-    toolbarTimer = setTimeout(() => {
-      if (!showClipboard && !toolbarEl?.matches(':hover') && !toolbarEl?.querySelector(':focus-visible')) hideToolbar();
-    }, 650);
   }
 
   $effect(() => {
@@ -542,6 +532,13 @@
       }
       return;
     }
+    if (ev.key === 'Escape' && overlay && toolbarOpen && !ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      hideToolbar();
+      rfb?.focus();
+      return;
+    }
     if (ev.key === 'F11') {
       ev.preventDefault();
       ev.stopPropagation();
@@ -592,7 +589,6 @@
   onDestroy(() => {
     destroyed = true;
     connectSeq++;
-    clearTimeout(toolbarTimer);
     window.removeEventListener('keydown', handleWindowKeydown, { capture: true });
     window.removeEventListener('focus', handleWindowFocus);
     if (passthroughActive) {
@@ -607,14 +603,7 @@
 </script>
 
 <div class="desktop-root" class:fullscreen-mode={isFullscreen}>
-  {#if overlay && !toolbarOpen}
-    <button class="toolbar-handle" aria-label="Show desktop toolbar (F8)"
-      aria-keyshortcuts="F8" title="Show desktop toolbar (F8)"
-      onpointerenter={() => { revealToolbar(); scheduleHide(); }} onclick={() => { revealToolbar(); releaseInput(); }}>
-    </button>
-  {/if}
-  <div role="group" aria-label="Desktop controls" class="tools" class:overlay class:concealed={overlay && !toolbarOpen}
-    onpointerenter={() => overlay && revealToolbar()} onpointerleave={() => overlay && scheduleHide()}>
+  <div role="group" aria-label="Desktop controls" class="tools" class:overlay class:concealed={overlay && !toolbarOpen}>
     <div bind:this={toolbarEl} class="desktop-toolbar" tabindex="-1">
       <div class="row" style="gap: 8px;">
         {#if connected}
@@ -883,27 +872,6 @@
     border-bottom: 1px solid var(--border);
   }
   .tools.concealed { visibility: hidden; pointer-events: none; }
-  button.toolbar-handle {
-    position: absolute;
-    z-index: 2;
-    top: 0;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 96px;
-    min-height: 0;
-    height: 12px;
-    padding: 0;
-    border: 0;
-    background: transparent;
-  }
-  .toolbar-handle::before {
-    content: '';
-    width: 56px;
-    height: 4px;
-    border-radius: 4px;
-    background: #b0d7f4;
-    box-shadow: 0 0 0 1px #142233ab;
-  }
   .feedback {
     position: absolute;
     z-index: 4;
