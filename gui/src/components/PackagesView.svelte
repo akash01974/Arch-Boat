@@ -17,7 +17,12 @@
   let busy = $state(false);
   let error = $state('');
   let preview = $state<AurPreview | null>(null);
-  let dialogEl = $state<HTMLDivElement>();
+  let dialogEl = $state<HTMLDialogElement>();
+
+  function closePreview() {
+    if (dialogEl?.open) dialogEl.close();
+    preview = null;
+  }
 
   async function refreshManifest() {
     busy = true;
@@ -90,7 +95,7 @@
     error = '';
     try {
       manifest = await api.installReviewedAur(preview);
-      preview = null;
+      closePreview();
     } catch (e) {
       error = String(e);
     } finally {
@@ -99,17 +104,11 @@
   }
 
   $effect(() => {
-    if (preview) dialogEl?.focus();
+    if (preview && dialogEl && !dialogEl.open) dialogEl.showModal();
   });
-
-  function onKeydown(event: KeyboardEvent) {
-    if (preview && event.key === 'Escape' && !busy) preview = null;
-  }
 
   onMount(refreshManifest);
 </script>
-
-<svelte:window onkeydown={onKeydown} />
 
 <div class="page-head">
   <div class="between">
@@ -252,68 +251,64 @@
 </div>
 
 {#if preview}
-  <div class="modal-backdrop">
-    <div
-      class="modal dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="aur-dialog-title"
-      aria-describedby="aur-dialog-help"
-      tabindex="-1"
-      bind:this={dialogEl}
-    >
-      <div class="dialog-head between">
-        <div>
-          <h3 id="aur-dialog-title">Review {preview.pkgname}</h3>
-          <p class="muted" id="aur-dialog-help">Check the build files before running makepkg.</p>
-        </div>
-        <button class="icon-btn" aria-label="Close AUR review" disabled={busy} onclick={() => (preview = null)}>
-          <X size={15} aria-hidden="true" />
-        </button>
+  <dialog
+    class="modal-dialog dialog"
+    aria-labelledby="aur-dialog-title"
+    aria-describedby="aur-dialog-help"
+    bind:this={dialogEl}
+    oncancel={(e) => { e.preventDefault(); if (!busy) closePreview(); }}
+  >
+    <div class="dialog-head between">
+      <div>
+        <h3 id="aur-dialog-title">Review {preview.pkgname}</h3>
+        <p class="muted" id="aur-dialog-help">Check the build files before running makepkg.</p>
       </div>
-
-      {#if error}
-        <div class="error-banner" role="alert">{error}</div>
-      {/if}
-      {#if preview.dep_report.missing_aur_deps.length > 0}
-        <div class="error-banner" role="alert">
-          <strong>Missing AUR dependencies.</strong> Install these first: {preview.dep_report.missing_aur_deps.join(', ')}
-        </div>
-      {/if}
-
-      <dl class="dependency-list">
-        <div>
-          <dt>Installed dependencies</dt>
-          <dd>{preview.dep_report.satisfied_installed.join(', ') || 'None'}</dd>
-        </div>
-        <div>
-          <dt>Repository dependencies</dt>
-          <dd>{preview.dep_report.available_in_repos.join(', ') || 'None'}</dd>
-        </div>
-      </dl>
-
-      <strong class="code-heading">PKGBUILD</strong>
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <pre class="code-box review-code" role="region" tabindex="0" aria-label={`PKGBUILD for ${preview.pkgname}`}>{preview.pkgbuild}</pre>
-      {#if preview.install_script}
-        <strong class="code-heading">.install script</strong>
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <pre class="code-box review-code" role="region" tabindex="0" aria-label={`Install script for ${preview.pkgname}`}>{preview.install_script}</pre>
-      {/if}
-
-      <div class="dialog-actions">
-        <button onclick={() => (preview = null)} disabled={busy}>Cancel</button>
-        <button
-          class="primary"
-          disabled={busy || preview.dep_report.missing_aur_deps.length > 0}
-          aria-busy={busy}
-          onclick={confirmAurBuild}
-        >
-          <Download size={15} aria-hidden="true" /> {busy ? 'Building…' : 'Approve & run makepkg'}
-        </button>
-      </div>
+      <button class="icon-btn" aria-label="Close AUR review" disabled={busy} onclick={closePreview}>
+        <X size={15} aria-hidden="true" />
+      </button>
     </div>
-  </div>
+
+    {#if error}
+      <div class="error-banner" role="alert">{error}</div>
+    {/if}
+    {#if preview.dep_report.missing_aur_deps.length > 0}
+      <div class="error-banner" role="alert">
+        <strong>Missing AUR dependencies.</strong> Install these first: {preview.dep_report.missing_aur_deps.join(', ')}
+      </div>
+    {/if}
+
+    <dl class="dependency-list">
+      <div>
+        <dt>Installed dependencies</dt>
+        <dd>{preview.dep_report.satisfied_installed.join(', ') || 'None'}</dd>
+      </div>
+      <div>
+        <dt>Repository dependencies</dt>
+        <dd>{preview.dep_report.available_in_repos.join(', ') || 'None'}</dd>
+      </div>
+    </dl>
+
+    <strong class="code-heading">PKGBUILD</strong>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <pre class="code-box review-code" role="region" tabindex="0" aria-label={`PKGBUILD for ${preview.pkgname}`}>{preview.pkgbuild}</pre>
+    {#if preview.install_script}
+      <strong class="code-heading">.install script</strong>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <pre class="code-box review-code" role="region" tabindex="0" aria-label={`Install script for ${preview.pkgname}`}>{preview.install_script}</pre>
+    {/if}
+
+    <div class="dialog-actions">
+      <button onclick={closePreview} disabled={busy}>Cancel</button>
+      <button
+        class="primary"
+        disabled={busy || preview.dep_report.missing_aur_deps.length > 0}
+        aria-busy={busy}
+        onclick={confirmAurBuild}
+      >
+        <Download size={15} aria-hidden="true" /> {busy ? 'Building…' : 'Approve & run makepkg'}
+      </button>
+    </div>
+  </dialog>
 {/if}
 
 <style>

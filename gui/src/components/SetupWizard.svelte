@@ -65,7 +65,7 @@
     error = '';
     output = '';
     progress = { phase: 'starting', message: 'Starting setup...', percent: 2 };
-    const clampedGb = Math.min(Math.max(Number(memoryGb) || 10, 1), Math.max(host.total_ram_gb, 64));
+    const clampedGb = Math.min(Math.max(Number(memoryGb) || 10, 1), Math.max(host.total_ram_gb, 1));
     const memLimit = `${Math.round(clampedGb * 2) / 2}g`;
     try {
       output = await api.setupCreate(memLimit, cpus, mode, restorePackages, (p) => {
@@ -154,7 +154,7 @@
               type="number"
               class="unit-input"
               min="1"
-              max={Math.max(host.total_ram_gb, 64)}
+              max={Math.max(host.total_ram_gb, 1)}
               step="1"
               bind:value={memoryGb}
               disabled={creating || (status?.container_exists ?? false)}
@@ -176,7 +176,7 @@
               id="setup-cpus"
               class="unit-input"
               min="0.5"
-              max={Math.max(host.cpu_cores, 64)}
+              max={Math.max(host.cpu_cores, 1)}
               step="0.5"
               placeholder="Auto"
               value={cpus ?? ''}

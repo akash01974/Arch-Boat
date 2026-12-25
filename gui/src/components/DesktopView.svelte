@@ -7,14 +7,13 @@
   import type RFB from '@novnc/novnc';
   import { loadRfb } from '../lib/loadRfb';
   import { api, type DesktopStatus } from '../lib/api';
+  import { RESOLUTIONS } from '../lib/constants';
 
   interface Props {
     onFullscreenChange?: (fullscreen: boolean) => void;
     openSetup?: () => void;
   }
   let { onFullscreenChange, openSetup }: Props = $props();
-
-  const RESOLUTIONS = ['1280x720', '1280x800', '1366x768', '1600x900', '1920x1080', '1920x1200', '2560x1440', '2560x1600', '3840x2160'];
 
   let status = $state<DesktopStatus | null>(null);
   let wm = $state('xfce4');
@@ -924,7 +923,7 @@
     overflow: hidden;
   }
 
-  .session-name { max-width: 22vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .session-name { max-width: 22vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-transform: capitalize; }
   .renderer { margin-bottom: 12px; color: var(--muted); }
   .desktop-viewport.captured { border-color: var(--accent); }
 
@@ -984,7 +983,6 @@
   }
 
   .session-warning { color: var(--warn); margin: 0 0 10px; }
-  .session-name { text-transform: capitalize; }
   .match-view { white-space: nowrap; }
 
   /* Hyprland can advertise a nonempty, fully transparent cursor image.

@@ -21,13 +21,15 @@
   let purgeHome = $state(false);
   let confirmVol = $state('');
 
+  let dialogEl = $state<HTMLDialogElement>();
+
   function closeReset() {
+    if (dialogEl?.open) dialogEl.close();
     showResetModal = false;
     purgeHome = false;
     confirmVol = '';
     error = '';
   }
-  let dialogEl = $state<HTMLDivElement>();
 
   async function refresh() {
     error = '';
@@ -133,17 +135,11 @@
   }
 
   $effect(() => {
-    if (showResetModal) dialogEl?.focus();
+    if (showResetModal && dialogEl && !dialogEl.open) dialogEl.showModal();
   });
-
-  function onKeydown(event: KeyboardEvent) {
-    if (showResetModal && event.key === 'Escape' && !busy) closeReset();
-  }
 
   onMount(refresh);
 </script>
-
-<svelte:window onkeydown={onKeydown} />
 
 <div class="page-head">
   <div class="between">
@@ -365,51 +361,47 @@
 </section>
 
 {#if showResetModal && cfg}
-  <div class="modal-backdrop">
-    <div
-      class="modal dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="reset-dialog-title"
-      aria-describedby="reset-dialog-body"
-      tabindex="-1"
-      bind:this={dialogEl}
-    >
-      <div class="dialog-head between">
-        <h3 id="reset-dialog-title">Confirm Environment Reset</h3>
-        <button class="icon-btn" aria-label="Close reset dialog" onclick={closeReset} disabled={busy}>
-          <X size={15} aria-hidden="true" />
-        </button>
-      </div>
-      <p id="reset-dialog-body">
-        This resets container <code>{cfg.container_name}</code> to <code>{cfg.image_name}</code>.
-        Persistent <code>/home/dev</code> ({cfg.home_volume}) is preserved unless you erase it below.
-      </p>
-      {#if error}<div class="error-banner" role="alert">{error}</div>{/if}
-      <label class="check-label purge-check">
-        <input type="checkbox" bind:checked={purgeHome} />
-        Also permanently erase persistent home volume ({cfg.home_volume})
-      </label>
-      {#if purgeHome}
-        <input
-          class="purge-input"
-          bind:value={confirmVol}
-          placeholder={`Type ${cfg.home_volume} to confirm`}
-          aria-label={`Type ${cfg.home_volume} to confirm erasing the home volume`}
-        />
-      {/if}
-      <div class="dialog-actions">
-        <button onclick={closeReset}>Cancel</button>
-        <button
-          class="danger"
-          disabled={busy || (purgeHome && confirmVol.trim() !== cfg.home_volume)}
-          onclick={confirmReset}
-        >
-          Confirm Reset
-        </button>
-      </div>
+  <dialog
+    class="modal-dialog dialog"
+    aria-labelledby="reset-dialog-title"
+    aria-describedby="reset-dialog-body"
+    bind:this={dialogEl}
+    oncancel={(e) => { e.preventDefault(); if (!busy) closeReset(); }}
+  >
+    <div class="dialog-head between">
+      <h3 id="reset-dialog-title">Confirm Environment Reset</h3>
+      <button class="icon-btn" aria-label="Close reset dialog" onclick={closeReset} disabled={busy}>
+        <X size={15} aria-hidden="true" />
+      </button>
     </div>
-  </div>
+    <p id="reset-dialog-body">
+      This resets container <code>{cfg.container_name}</code> to <code>{cfg.image_name}</code>.
+      Persistent <code>/home/dev</code> ({cfg.home_volume}) is preserved unless you erase it below.
+    </p>
+    {#if error}<div class="error-banner" role="alert">{error}</div>{/if}
+    <label class="check-label purge-check">
+      <input type="checkbox" bind:checked={purgeHome} />
+      Also permanently erase persistent home volume ({cfg.home_volume})
+    </label>
+    {#if purgeHome}
+      <input
+        class="purge-input"
+        bind:value={confirmVol}
+        placeholder={`Type ${cfg.home_volume} to confirm`}
+        aria-label={`Type ${cfg.home_volume} to confirm erasing the home volume`}
+      />
+    {/if}
+    <div class="dialog-actions">
+      <button onclick={closeReset} disabled={busy}>Cancel</button>
+      <button
+        class="danger"
+        disabled={busy || (purgeHome && confirmVol.trim() !== cfg.home_volume)}
+        onclick={confirmReset}
+      >
+        Confirm Reset
+      </button>
+    </div>
+  </dialog>
 {/if}
 
 <style>

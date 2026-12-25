@@ -4,14 +4,18 @@
   import { api } from '../lib/api';
 
   let lines = $state<string[]>([]);
+  let loading = $state(true);
   let error = $state('');
 
   async function refresh() {
+    loading = true;
     error = '';
     try {
       lines = await api.getLogs(120);
     } catch (e) {
       error = String(e);
+    } finally {
+      loading = false;
     }
   }
 
@@ -23,8 +27,8 @@
     <h2>Logs</h2>
     <span class="muted count">{lines.length} {lines.length === 1 ? 'line' : 'lines'}</span>
   </div>
-  <button onclick={refresh}>
-    <RefreshCw size={15} aria-hidden="true" /> Refresh
+  <button onclick={refresh} disabled={loading} aria-busy={loading}>
+    <RefreshCw size={15} aria-hidden="true" /> {loading ? 'Loading…' : 'Refresh'}
   </button>
 </div>
 
@@ -33,7 +37,7 @@
 {/if}
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-<pre class="code-box logs" role="region" aria-label="Container logs" tabindex="0">{lines.length ? lines.join('\n') : 'No log entries yet.'}</pre>
+<pre class="code-box logs" role="region" aria-label="Container logs" tabindex="0">{loading && lines.length === 0 ? 'Loading logs…' : lines.length ? lines.join('\n') : 'No log entries yet.'}</pre>
 
 <style>
   .page-head {

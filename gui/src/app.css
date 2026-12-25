@@ -77,8 +77,8 @@ body {
 .brand-meta { display: flex; flex-direction: column; min-width: 0; }
 .brand-status { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--border); flex: none; }
-.status-dot.live { background: #56d364; }
-.status-dot.stopped { background: #e3b341; }
+.status-dot.live { background: var(--ok); }
+.status-dot.stopped { background: var(--warn); }
 .sidebar-footer { margin-top: 10px; padding: 8px 10px 0; font-size: 11px; color: var(--muted); opacity: 0.72; }
 h1, h2, h3, strong { font-weight: 600; }
 h1 { font-size: 20px; margin: 0; }
@@ -101,7 +101,7 @@ button.nav-btn {
 .skip { position: fixed; top: -100px; background: var(--surface); color: var(--accent); padding: 8px; }
 .skip:focus { top: 0; z-index: 10; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-:where(.row, .between, .grid-2, .grid-3) > * { min-width: 0; }
+:where(.row, .between, .grid-2) > * { min-width: 0; }
 .mono, code, .error-banner, .card { overflow-wrap: anywhere; }
 .between { flex-wrap: wrap; }
 button, input, select, textarea { font-family: inherit; max-width: 100%; accent-color: var(--accent); }
@@ -133,12 +133,6 @@ button svg { flex-shrink: 0; }
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 16px;
-}
-
-.grid-3 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 12px;
 }
 
 .row {
@@ -186,8 +180,8 @@ button.primary:hover:not(:disabled) {
 }
 
 button.danger {
-  background: rgba(248, 81, 73, 0.15);
-  border-color: rgba(248, 81, 73, 0.5);
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
   color: #ff8078;
 }
 
@@ -212,20 +206,20 @@ select {
 
 .badge.pass {
   color: #56d364;
-  border-color: rgba(46, 160, 67, 0.5);
-  background: rgba(46, 160, 67, 0.14);
+  border-color: color-mix(in srgb, var(--ok) 50%, transparent);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
 }
 
 .badge.warn {
   color: #e3b341;
-  border-color: rgba(210, 153, 34, 0.5);
-  background: rgba(210, 153, 34, 0.14);
+  border-color: color-mix(in srgb, var(--warn) 50%, transparent);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
 }
 
 .badge.fail {
   color: #ff8078;
-  border-color: rgba(248, 81, 73, 0.5);
-  background: rgba(248, 81, 73, 0.14);
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
 }
 
 .notice {
@@ -269,26 +263,29 @@ pre.code-box {
   background: var(--accent);
 }
 
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.72);
-  display: flex;
+.check-label {
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  padding: 20px;
-  z-index: 100;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
 }
 
-.modal {
+dialog.modal-dialog {
   background: var(--surface);
+  color: var(--text);
   border: 1px solid var(--border);
   border-radius: 10px;
   max-width: 780px;
-  width: 100%;
+  width: min(780px, calc(100vw - 40px));
   max-height: 90vh;
   overflow-y: auto;
   padding: 20px;
+}
+
+dialog.modal-dialog::backdrop {
+  background: rgba(2, 9, 16, 0.75);
 }
 
 .muted {
@@ -296,8 +293,8 @@ pre.code-box {
 }
 
 .error-banner {
-  background: rgba(248, 81, 73, 0.12);
-  border: 1px solid rgba(248, 81, 73, 0.45);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
   color: #ffb4ae;
   padding: 12px 16px;
   border-radius: 6px;

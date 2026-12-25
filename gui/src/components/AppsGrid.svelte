@@ -8,6 +8,7 @@
   let sort = $state('usage');
   let filter = $state('');
   let loading = $state(false);
+  let actionBusy = $state(false);
   let error = $state('');
   let modalError = $state('');
   let showAdd = $state(false);
@@ -15,7 +16,7 @@
   let newName = $state('');
   let newExec = $state('');
   let newPrime = $state(false);
-  let dialogEl = $state<HTMLDivElement>();
+  let dialogEl = $state<HTMLDialogElement>();
 
   async function refresh() {
     loading = true;
@@ -32,32 +33,44 @@
   }
 
   async function launch(app: ContainerApp) {
+    if (actionBusy) return;
+    actionBusy = true;
     error = '';
     try {
       await api.launchApp(app.app_id, app.prime);
       await refresh();
     } catch (e) {
       error = String(e);
+    } finally {
+      actionBusy = false;
     }
   }
 
   async function toggleExport(app: ContainerApp) {
+    if (actionBusy) return;
+    actionBusy = true;
     error = '';
     try {
       await api.toggleAppExport(app.app_id, !app.exported);
       await refresh();
     } catch (e) {
       error = String(e);
+    } finally {
+      actionBusy = false;
     }
   }
 
   async function togglePrime(app: ContainerApp) {
+    if (actionBusy) return;
+    actionBusy = true;
     error = '';
     try {
       await api.toggleAppPrime(app.app_id, !app.prime);
       await refresh();
     } catch (e) {
       error = String(e);
+    } finally {
+      actionBusy = false;
     }
   }
 
@@ -84,17 +97,20 @@
   }
 
   function closeAdd() {
+    if (dialogEl?.open) dialogEl.close();
     showAdd = false;
     modalError = '';
   }
 
   async function addCustom() {
+    if (actionBusy) return;
     modalError = '';
     const exec_argv = parseExecArgv(newExec.trim());
     if (!newId.trim() || !newName.trim() || exec_argv.length === 0) {
       modalError = 'Custom app needs id, name, and command.';
       return;
     }
+    actionBusy = true;
     try {
       await api.upsertCustomApp({
         id: newId.trim(),
@@ -107,29 +123,40 @@
       await refresh();
     } catch (e) {
       modalError = String(e);
+    } finally {
+      actionBusy = false;
     }
   }
 
   async function removeCustom(id: string) {
+    if (actionBusy) return;
+    actionBusy = true;
     error = '';
     try {
       await api.removeCustomApp(id);
       await refresh();
     } catch (e) { error = String(e); }
+    finally { actionBusy = false; }
   }
 
   async function launchCustom(app: CustomApp) {
+    if (actionBusy) return;
+    actionBusy = true;
     error = '';
     try { await api.launchCustomApp(app.id, app.prime); await refresh(); }
     catch (e) { error = String(e); }
+    finally { actionBusy = false; }
   }
 
   async function toggleCustomPrime(app: CustomApp) {
+    if (actionBusy) return;
+    actionBusy = true;
     error = '';
     try {
       await api.upsertCustomApp({ ...app, prime: !app.prime });
       await refresh();
     } catch (e) { error = String(e); }
+    finally { actionBusy = false; }
   }
 
   const filtered = $derived(
@@ -156,17 +183,11 @@
   }
 
   $effect(() => {
-    if (showAdd) dialogEl?.focus();
+    if (showAdd && dialogEl && !dialogEl.open) dialogEl.showModal();
   });
-
-  function onKeydown(event: KeyboardEvent) {
-    if (showAdd && event.key === 'Escape') closeAdd();
-  }
 
   onMount(refresh);
 </script>
-
-<svelte:window onkeydown={onKeydown} />
 
 <div class="page-head">
   <div class="between">
@@ -201,52 +222,48 @@
 {/if}
 
 {#if showAdd}
-  <div class="modal-backdrop">
-    <div
-      class="modal dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="shortcut-dialog-title"
-      aria-describedby="shortcut-dialog-help"
-      tabindex="-1"
-      bind:this={dialogEl}
-    >
-      <div class="dialog-head between">
-        <div>
-          <h3 id="shortcut-dialog-title">New shortcut</h3>
-          <p class="muted" id="shortcut-dialog-help">Runs an argv command in the container, without a shell.</p>
-        </div>
-        <button class="icon-btn" aria-label="Close new shortcut dialog" onclick={closeAdd}>
-          <X size={15} aria-hidden="true" />
-        </button>
+  <dialog
+    class="modal-dialog dialog"
+    aria-labelledby="shortcut-dialog-title"
+    aria-describedby="shortcut-dialog-help"
+    bind:this={dialogEl}
+    oncancel={(e) => { e.preventDefault(); if (!actionBusy) closeAdd(); }}
+  >
+    <div class="dialog-head between">
+      <div>
+        <h3 id="shortcut-dialog-title">New shortcut</h3>
+        <p class="muted" id="shortcut-dialog-help">Runs an argv command in the container, without a shell.</p>
       </div>
-      {#if modalError}
-        <div class="error-banner" role="alert">{modalError}</div>
-      {/if}
-      <form onsubmit={(e) => { e.preventDefault(); addCustom(); }}>
-        <div class="form-row">
-          <label for="shortcut-id">ID</label>
-          <input id="shortcut-id" bind:value={newId} placeholder="my-tool" autocomplete="off" />
-        </div>
-        <div class="form-row">
-          <label for="shortcut-name">Name</label>
-          <input id="shortcut-name" bind:value={newName} placeholder="My tool" autocomplete="off" />
-        </div>
-        <div class="form-row">
-          <label for="shortcut-exec">Command</label>
-          <input id="shortcut-exec" class="mono" bind:value={newExec} placeholder="/usr/bin/mytool --flag" autocomplete="off" />
-        </div>
-        <div class="form-help muted mono">argv split on whitespace; quotes group arguments</div>
-        <div class="dialog-actions">
-          <label class="check-label" for="shortcut-prime">
-            <input id="shortcut-prime" type="checkbox" bind:checked={newPrime} /> Prime
-          </label>
-          <button type="button" onclick={closeAdd}>Cancel</button>
-          <button type="submit" class="primary"><Plus size={15} aria-hidden="true" /> Save</button>
-        </div>
-      </form>
+      <button class="icon-btn" aria-label="Close new shortcut dialog" onclick={closeAdd} disabled={actionBusy}>
+        <X size={15} aria-hidden="true" />
+      </button>
     </div>
-  </div>
+    {#if modalError}
+      <div class="error-banner" role="alert">{modalError}</div>
+    {/if}
+    <form onsubmit={(e) => { e.preventDefault(); addCustom(); }}>
+      <div class="form-row">
+        <label for="shortcut-id">ID</label>
+        <input id="shortcut-id" bind:value={newId} placeholder="my-tool" autocomplete="off" />
+      </div>
+      <div class="form-row">
+        <label for="shortcut-name">Name</label>
+        <input id="shortcut-name" bind:value={newName} placeholder="My tool" autocomplete="off" />
+      </div>
+      <div class="form-row">
+        <label for="shortcut-exec">Command</label>
+        <input id="shortcut-exec" class="mono" bind:value={newExec} placeholder="/usr/bin/mytool --flag" autocomplete="off" />
+      </div>
+      <div class="form-help muted mono">argv split on whitespace; quotes group arguments</div>
+      <div class="dialog-actions">
+        <label class="check-label" for="shortcut-prime">
+          <input id="shortcut-prime" type="checkbox" bind:checked={newPrime} /> Prime
+        </label>
+        <button type="button" onclick={closeAdd} disabled={actionBusy}>Cancel</button>
+        <button type="submit" class="primary" disabled={actionBusy}><Plus size={15} aria-hidden="true" /> Save</button>
+      </div>
+    </form>
+  </dialog>
 {/if}
 
 {#if filteredCustom.length > 0}
@@ -265,13 +282,13 @@
           </div>
           <div class="app-command mono muted detail" title={app.exec_argv.join(' ')}>{app.exec_argv.join(' ')}</div>
           <div class="row actions">
-            <button class="primary" aria-label={`Launch ${app.name}`} onclick={() => launchCustom(app)}>
+            <button class="primary" disabled={actionBusy || loading} aria-label={`Launch ${app.name}`} onclick={() => launchCustom(app)}>
               <Play size={14} aria-hidden="true" /> Launch
             </button>
-            <button aria-pressed={app.prime} aria-label={`${app.prime ? 'Disable' : 'Enable'} Prime for ${app.name}`} onclick={() => toggleCustomPrime(app)}>
+            <button disabled={actionBusy || loading} aria-pressed={app.prime} aria-label={`${app.prime ? 'Disable' : 'Enable'} Prime for ${app.name}`} onclick={() => toggleCustomPrime(app)}>
               Prime {app.prime ? 'on' : 'off'}
             </button>
-            <button class="danger" aria-label={`Remove ${app.name}`} onclick={() => removeCustom(app.id)}>
+            <button class="danger" disabled={actionBusy || loading} aria-label={`Remove ${app.name}`} onclick={() => removeCustom(app.id)}>
               <Trash size={14} aria-hidden="true" /> Remove
             </button>
           </div>
@@ -305,13 +322,13 @@
           <span class="muted detail">{app.source ?? 'system'}{app.launch_count ? ` · ${app.launch_count} launches` : ''}</span>
         </div>
         <div class="row actions">
-          <button class="primary" aria-label={`Launch ${app.entry.name}`} onclick={() => launch(app)}>
+          <button class="primary" disabled={actionBusy || loading} aria-label={`Launch ${app.entry.name}`} onclick={() => launch(app)}>
             <Play size={14} aria-hidden="true" /> Launch
           </button>
-          <button aria-pressed={app.exported} aria-label={`${app.exported ? 'Unexport' : 'Export'} ${app.entry.name}`} onclick={() => toggleExport(app)}>
+          <button disabled={actionBusy || loading} aria-pressed={app.exported} aria-label={`${app.exported ? 'Unexport' : 'Export'} ${app.entry.name}`} onclick={() => toggleExport(app)}>
             {app.exported ? 'Unexport' : 'Export'}
           </button>
-          <button aria-pressed={app.prime} aria-label={`${app.prime ? 'Disable' : 'Enable'} Prime for ${app.entry.name}`} onclick={() => togglePrime(app)}>
+          <button disabled={actionBusy || loading} aria-pressed={app.prime} aria-label={`${app.prime ? 'Disable' : 'Enable'} Prime for ${app.entry.name}`} onclick={() => togglePrime(app)}>
             Prime {app.prime ? 'on' : 'off'}
           </button>
         </div>

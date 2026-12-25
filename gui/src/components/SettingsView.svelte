@@ -27,21 +27,9 @@
     type LifecycleStatus,
     type QuickFolder,
   } from '../lib/api';
+  import { DISPLAY_SCALES, RESOLUTIONS } from '../lib/constants';
 
   let { openSetup }: { openSetup?: () => void } = $props();
-
-  const DISPLAY_SCALES = [100, 125, 150, 175, 200] as const;
-  const RESOLUTIONS = [
-    '1280x720',
-    '1280x800',
-    '1366x768',
-    '1600x900',
-    '1920x1080',
-    '1920x1200',
-    '2560x1440',
-    '2560x1600',
-    '3840x2160',
-  ] as const;
 
   let cfg = $state<Config | null>(null);
   let status = $state<LifecycleStatus | null>(null);
@@ -54,11 +42,12 @@
   let error = $state('');
   let saving = $state(false);
   let applying = $state(false);
+  let actionBusy = $state(false);
   let showApply = $state(false);
   let confirmName = $state('');
   let confirmSensitive = $state(false);
   let sensitiveWarnings = $state<string[]>([]);
-  let dialogEl = $state<HTMLDivElement>();
+  let dialogEl = $state<HTMLDialogElement>();
 
   function parseGigabytes(raw: string): number | null {
     const m = raw.trim().match(/^(\d+(?:\.\d+)?)\s*[gG][bB]?$/);
@@ -83,7 +72,7 @@
     if (!cfg) return;
     const n = Number(value);
     if (!Number.isFinite(n) || n <= 0) return;
-    const clamped = Math.min(Math.max(n, 1), Math.max(host.total_ram_gb, 64));
+    const clamped = Math.min(Math.max(n, 1), Math.max(host.total_ram_gb, 1));
     const formatted = formatGigabytes(clamped);
     if (cfg.mode === 'normal') {
       cfg.memory_limit = formatted;
@@ -108,7 +97,7 @@
     }
     const n = Number(value);
     if (!Number.isFinite(n) || n <= 0) return;
-    target.cpus = Math.min(Math.max(n, 0.5), Math.max(host.cpu_cores, 64));
+    target.cpus = Math.min(Math.max(n, 0.5), Math.max(host.cpu_cores, 1));
   }
 
   function stepAppScale(delta: number) {
@@ -125,7 +114,8 @@
   }
 
   async function onDisplayScaleChange(next: number) {
-    if (!cfg) return;
+    if (!cfg || actionBusy) return;
+    actionBusy = true;
     error = '';
     message = '';
     try {
@@ -134,11 +124,14 @@
       message = `Display scaling set to ${applied}%.`;
     } catch (e) {
       error = String(e);
+    } finally {
+      actionBusy = false;
     }
   }
 
   async function onResolutionChange(next: string) {
-    if (!cfg || !next) return;
+    if (!cfg || !next || actionBusy) return;
+    actionBusy = true;
     error = '';
     message = '';
     try {
@@ -147,6 +140,8 @@
       message = `Desktop resolution set to ${next}.`;
     } catch (e) {
       error = String(e);
+    } finally {
+      actionBusy = false;
     }
   }
 
@@ -241,7 +236,8 @@
   }
 
   async function toggleAutostart() {
-    if (!cfg) return;
+    if (!cfg || actionBusy) return;
+    actionBusy = true;
     error = '';
     try {
       const next = !cfg.autostart;
@@ -250,6 +246,8 @@
       message = next ? 'Autostart enabled.' : 'Autostart disabled.';
     } catch (e) {
       error = String(e);
+    } finally {
+      actionBusy = false;
     }
   }
 
@@ -270,6 +268,7 @@
   }
 
   function closeApply() {
+    if (dialogEl?.open) dialogEl.close();
     showApply = false;
     error = '';
     sensitiveWarnings = [];
@@ -302,17 +301,11 @@
   }
 
   $effect(() => {
-    if (showApply) dialogEl?.focus();
+    if (showApply && dialogEl && !dialogEl.open) dialogEl.showModal();
   });
-
-  function onKeydown(event: KeyboardEvent) {
-    if (showApply && event.key === 'Escape' && !applying) closeApply();
-  }
 
   onMount(load);
 </script>
-
-<svelte:window onkeydown={onKeydown} />
 
 <div class="page-head">
   <div class="between">
@@ -370,7 +363,7 @@
                 type="number"
                 class="unit-input"
                 min="1"
-                max={Math.max(host.total_ram_gb, 64)}
+                max={Math.max(host.total_ram_gb, 1)}
                 step="1"
                 value={activeMemoryGb}
                 onchange={(e) => setMemoryGb(e.currentTarget.value)}
@@ -402,7 +395,7 @@
               type="number"
               class="unit-input"
               min="0.5"
-              max={Math.max(host.cpu_cores, 64)}
+              max={Math.max(host.cpu_cores, 1)}
               step="0.5"
               placeholder="Auto"
               value={activeCpus ?? ''}
@@ -458,6 +451,7 @@
             role="switch"
             aria-checked={cfg.autostart}
             aria-label="Auto Start Container"
+            disabled={actionBusy || saving || applying}
             onclick={toggleAutostart}
           >
             <span class="switch-thumb"></span>
@@ -534,6 +528,7 @@
           <select
             id="display-scale"
             class="cfg-select compact"
+            disabled={actionBusy || saving || applying}
             value={cfg.desktop.scale_percent}
             onchange={(e) => void onDisplayScaleChange(Number(e.currentTarget.value))}
           >
@@ -603,6 +598,7 @@
           <select
             id="desktop-res"
             class="cfg-select compact"
+            disabled={actionBusy || saving || applying}
             value={cfg.desktop.resolution}
             onchange={(e) => void onResolutionChange(e.currentTarget.value)}
           >
@@ -694,53 +690,49 @@
   </div>
 
   {#if showApply}
-    <div class="modal-backdrop">
-      <div
-        class="modal dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="apply-dialog-title"
-        aria-describedby="apply-dialog-body"
-        tabindex="-1"
-        bind:this={dialogEl}
-      >
-        <div class="dialog-head between">
-          <h3 id="apply-dialog-title">Apply config and recreate container</h3>
-          <button class="icon-btn" aria-label="Close apply dialog" onclick={closeApply} disabled={applying}>
-            <X size={15} aria-hidden="true" />
-          </button>
-        </div>
-        <p id="apply-dialog-body">
-          This will <strong>recreate</strong> <code>{cfg.container_name}</code> to apply resource, mode and folder
-          changes. ArchBoat snapshots the filesystem and keeps the home volume <code>{cfg.home_volume}</code>.
-          Save your work first: running applications close and unsaved changes are lost.
-          {#if cfg.mode === 'normal'}Programs and startup files from the container can reach Normal mode integrations and shared folders.{/if}
-        </p>
-        {#if error}<div class="error-banner" role="alert">{error}</div>{/if}
-        {#if sensitiveWarnings.length > 0}
-          <div class="error-banner" role="alert">
-            <strong>Sensitive folders detected</strong>
-            {#each sensitiveWarnings as w}
-              <div class="sensitive-line">{w}</div>
-            {/each}
-            <label class="check-label confirm-check">
-              <input type="checkbox" bind:checked={confirmSensitive} />
-              I understand these paths may expose sensitive host data to the container.
-            </label>
-          </div>
-        {/if}
-        <label class="confirm-block" for="confirm-name">
-          <span class="muted">Type <code>{cfg.container_name}</code> to confirm</span>
-          <input id="confirm-name" bind:value={confirmName} placeholder={cfg.container_name} />
-        </label>
-        <div class="dialog-actions">
-          <button onclick={closeApply} disabled={applying}>Cancel</button>
-          <button class="danger" onclick={applyAndRecreate} disabled={applying || confirmName.trim() !== cfg.container_name || (sensitiveWarnings.length > 0 && !confirmSensitive)}>
-            {applying ? 'Applying...' : 'Apply & Recreate'}
-          </button>
-        </div>
+    <dialog
+      class="modal-dialog dialog"
+      aria-labelledby="apply-dialog-title"
+      aria-describedby="apply-dialog-body"
+      bind:this={dialogEl}
+      oncancel={(e) => { e.preventDefault(); if (!applying) closeApply(); }}
+    >
+      <div class="dialog-head between">
+        <h3 id="apply-dialog-title">Apply config and recreate container</h3>
+        <button class="icon-btn" aria-label="Close apply dialog" onclick={closeApply} disabled={applying}>
+          <X size={15} aria-hidden="true" />
+        </button>
       </div>
-    </div>
+      <p id="apply-dialog-body">
+        This will <strong>recreate</strong> <code>{cfg.container_name}</code> to apply resource, mode and folder
+        changes. ArchBoat snapshots the filesystem and keeps the home volume <code>{cfg.home_volume}</code>.
+        Save your work first: running applications close and unsaved changes are lost.
+        {#if cfg.mode === 'normal'}Programs and startup files from the container can reach Normal mode integrations and shared folders.{/if}
+      </p>
+      {#if error}<div class="error-banner" role="alert">{error}</div>{/if}
+      {#if sensitiveWarnings.length > 0}
+        <div class="error-banner" role="alert">
+          <strong>Sensitive folders detected</strong>
+          {#each sensitiveWarnings as w}
+            <div class="sensitive-line">{w}</div>
+          {/each}
+          <label class="check-label confirm-check">
+            <input type="checkbox" bind:checked={confirmSensitive} />
+            I understand these paths may expose sensitive host data to the container.
+          </label>
+        </div>
+      {/if}
+      <label class="confirm-block" for="confirm-name">
+        <span class="muted">Type <code>{cfg.container_name}</code> to confirm</span>
+        <input id="confirm-name" bind:value={confirmName} placeholder={cfg.container_name} />
+      </label>
+      <div class="dialog-actions">
+        <button onclick={closeApply} disabled={applying}>Cancel</button>
+        <button class="danger" onclick={applyAndRecreate} disabled={applying || confirmName.trim() !== cfg.container_name || (sensitiveWarnings.length > 0 && !confirmSensitive)}>
+          {applying ? 'Applying...' : 'Apply & Recreate'}
+        </button>
+      </div>
+    </dialog>
   {/if}
 {/if}
 
@@ -886,11 +878,11 @@
 
   .runtime-inline {
     font-weight: 600;
-    color: #e3b341;
+    color: var(--warn);
   }
 
   .runtime-inline.live {
-    color: #56d364;
+    color: var(--ok);
   }
 
   .cfg-control {
@@ -1038,15 +1030,6 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    white-space: nowrap;
-  }
-
-  .check-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 12px;
-    color: var(--muted);
     white-space: nowrap;
   }
 
