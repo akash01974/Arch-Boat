@@ -343,7 +343,36 @@ fn docker_exec_status_output(container: &str, cmd: &[&str]) -> Result<(i32, Stri
     Ok((code, stdout))
 }
 
+/// Reject concurrent or stale-locked pacman transactions with a clear message
+/// instead of letting pacman fail silently with `exited with status 1`.
+pub fn ensure_pacman_unlocked(container: &str) -> Result<()> {
+    let check = [
+        "sh".to_string(),
+        "-c".to_string(),
+        "if pgrep -x pacman >/dev/null 2>&1; then echo running; elif [ -e /var/lib/pacman/db.lck ]; then echo stale; fi".to_string(),
+    ];
+    if let Ok(out) = docker_exec_capture(container, &check) {
+        match out.trim() {
+            "running" => {
+                return Err(ArchBoatError::Environment(
+                    "A package installation (pacman) is already running inside the container. Wait for it to finish, then try again.".to_string(),
+                ));
+            }
+            "stale" => {
+                return Err(ArchBoatError::Environment(
+                    "Pacman database is locked (/var/lib/pacman/db.lck) with no active pacman process. Remove the stale lock file inside the container and retry.".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn docker_exec_inherit(container: &str, cmd: &[String]) -> Result<()> {
+    if cmd.iter().any(|a| a == "pacman") {
+        ensure_pacman_unlocked(container)?;
+    }
     let mut args = vec!["exec".to_string(), container.to_string()];
     args.extend(cmd.iter().cloned());
     let code = DockerCli::run_inherit(&args)?;

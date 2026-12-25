@@ -38,6 +38,7 @@
   let canvasObserver: MutationObserver | undefined;
   let usePrime = $state(false);
   let busy = $state(false);
+  let busyMessage = $state('');
   let connecting = $state(false);
   let connected = $state(false);
   let localCursor = $state(false);
@@ -378,8 +379,10 @@
     label: string,
     fn: () => Promise<void>,
     disconnectFirst = false,
+    progressText = '',
   ) {
     busy = true;
+    busyMessage = progressText || `${label}…`;
     error = '';
     message = '';
     try {
@@ -395,6 +398,7 @@
       showDetails = true;
     } finally {
       busy = false;
+      busyMessage = '';
     }
   }
 
@@ -659,6 +663,8 @@
     <div role="alert" class="error-banner feedback">{error}
       <button onclick={() => error = ''}>Dismiss</button>
     </div>
+  {:else if busy && busyMessage}
+    <div class="feedback card" role="status">{busyMessage}</div>
   {:else if message}
     <div class="feedback card" role="status">{message}</div>
   {/if}
@@ -715,9 +721,9 @@
             <button
               class="primary"
               disabled={busy}
-              onclick={() => runDesktopAction('Desktop installed', installSelected)}
+              onclick={() => runDesktopAction('Desktop installed', installSelected, false, `Installing ${wm} packages via pacman — this may take a few minutes…`)}
             >
-              Install {wm}
+              {busy ? 'Installing…' : `Install ${wm}`}
             </button>
           {/if}
           {#if status?.installed || status?.running}

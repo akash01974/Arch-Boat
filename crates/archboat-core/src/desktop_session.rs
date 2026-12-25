@@ -680,6 +680,7 @@ fn install_selected_packages(paths: &Paths, cfg: &Config) -> Result<()> {
     let pkgs = desktop_packages_for_config(cfg);
     let pacman_args = build_pacman_install_args(&pkgs)?;
     check_free_disk_gate(&docker_root_dir(), EST_PACKAGE_OP_BYTES)?;
+    crate::packages::ensure_pacman_unlocked(&cfg.container_name)?;
     let mut exec_args = vec!["exec".to_string(), cfg.container_name.clone()];
     exec_args.extend(pacman_args);
     let code = DockerCli::run_inherit(&exec_args)?;
