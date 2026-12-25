@@ -3,7 +3,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 export interface CheckResult {
   id: string;
   name: string;
-  status: 'Pass' | 'Warn' | 'Fail' | 'NotApplicable';
+  status: 'pass' | 'warn' | 'fail' | 'not_applicable';
   summary: string;
   details: string[];
   fix: string | null;

@@ -83,14 +83,27 @@
     }
   }
 
-  function copyText(text: string) {
-    navigator.clipboard?.writeText(text);
+  let copyNotice = $state('');
+
+  async function copyText(text: string) {
+    try {
+      await api.writeHostClipboard(text);
+      copyNotice = 'Copied fix command to clipboard.';
+    } catch {
+      try {
+        await navigator.clipboard?.writeText(text);
+        copyNotice = 'Copied fix command to clipboard.';
+      } catch {
+        copyNotice = 'Unable to copy automatically; select and copy the command manually.';
+      }
+    }
+    setTimeout(() => { copyNotice = ''; }, 2400);
   }
 
   onMount(refresh);
 
   const blockingFails = $derived(
-    (report?.checks ?? []).filter((c) => c.status === 'Fail' && !(mode === 'isolated' && ['display', 'audio', 'gpu', 'graphical_session'].includes(c.id)))
+    (report?.checks ?? []).filter((c) => c.status === 'fail' && !(mode === 'isolated' && ['display', 'audio', 'gpu', 'graphical_session'].includes(c.id)))
   );
 </script>
 
@@ -115,6 +128,9 @@
 
 {#if error}
   <div class="error-banner" role="alert">{error}</div>
+{/if}
+{#if copyNotice}
+  <div class="card" role="status">{copyNotice}</div>
 {/if}
 
 <section class="section" aria-labelledby="firstrun-heading">
@@ -272,11 +288,11 @@
             <strong>{check.name}</strong>
             <span
               class="badge"
-              class:pass={check.status === 'Pass'}
-              class:warn={check.status === 'Warn'}
-              class:fail={check.status === 'Fail'}
+              class:pass={check.status === 'pass'}
+              class:warn={check.status === 'warn'}
+              class:fail={check.status === 'fail'}
             >
-              {check.status === 'NotApplicable' ? 'N/A' : check.status.toUpperCase()}
+              {check.status === 'not_applicable' ? 'N/A' : check.status.toUpperCase()}
             </span>
           </div>
           <div class="check-summary">{check.summary}</div>

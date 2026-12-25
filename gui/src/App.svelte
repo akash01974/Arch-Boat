@@ -28,6 +28,7 @@
   let containerName = $state('archboat');
   let containerRunning = $state(false);
   let containerExists = $state(false);
+  let containerMode = $state<'normal' | 'isolated' | 'hardened'>('normal');
 
   async function refreshSidebarStatus() {
     try {
@@ -37,7 +38,10 @@
       ]);
       containerExists = status.container_exists;
       containerRunning = status.container_running;
-      if (cfg) containerName = cfg.container_name;
+      if (cfg) {
+        containerName = cfg.container_name;
+        containerMode = cfg.mode;
+      }
       return status;
     } catch {
       return null;
@@ -55,8 +59,16 @@
       } else if (initialTab === 'desktop') {
         // An unavailable host audio socket need not block the private viewer.
         tab = 'desktop';
-      } else if ((await api.getDoctorReport()).has_failures && tab === 'dashboard') {
-        tab = 'setup';
+      } else {
+        const doc = await api.getDoctorReport();
+        const blocking = doc.checks.some(
+          (c) =>
+            c.status === 'fail' &&
+            !(containerMode === 'isolated' && ['display', 'audio', 'gpu', 'graphical_session'].includes(c.id)),
+        );
+        if (blocking && tab === 'dashboard') {
+          tab = 'setup';
+        }
       }
     } catch {
       tab = 'setup';
@@ -100,7 +112,11 @@
         onDone={() => { void refreshSidebarStatus(); tab = 'dashboard'; }}
       />
     {:else if tab === 'dashboard'}
-      <Dashboard openDesktop={() => (tab = 'desktop')} openSetup={() => (tab = 'setup')} />
+      <Dashboard
+        openDesktop={() => (tab = 'desktop')}
+        openSetup={() => (tab = 'setup')}
+        onStatusChange={() => { void refreshSidebarStatus(); }}
+      />
     {:else if tab === 'desktop'}
       <DesktopView onFullscreenChange={(fs) => (desktopFullscreen = fs)} openSetup={() => (tab = 'setup')} />
     {:else if tab === 'sandbox'}

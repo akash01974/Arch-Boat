@@ -22,6 +22,7 @@ pub fn run() {
                 if let Some(bridge) = window.try_state::<desktop_bridge::DesktopBridgeState>() {
                     desktop_bridge::disconnect(&bridge);
                 }
+                archboat_core::sandbox_proxy::stop_if_running();
             }
         })
         .invoke_handler(tauri::generate_handler![

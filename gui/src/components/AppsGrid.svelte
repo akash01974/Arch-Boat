@@ -9,6 +9,7 @@
   let filter = $state('');
   let loading = $state(false);
   let error = $state('');
+  let modalError = $state('');
   let showAdd = $state(false);
   let newId = $state('');
   let newName = $state('');
@@ -82,11 +83,16 @@
     return out;
   }
 
+  function closeAdd() {
+    showAdd = false;
+    modalError = '';
+  }
+
   async function addCustom() {
-    error = '';
+    modalError = '';
     const exec_argv = parseExecArgv(newExec.trim());
     if (!newId.trim() || !newName.trim() || exec_argv.length === 0) {
-      error = 'Custom app needs id, name, and command.';
+      modalError = 'Custom app needs id, name, and command.';
       return;
     }
     try {
@@ -97,10 +103,10 @@
         icon: null,
         prime: newPrime,
       });
-      newId = ''; newName = ''; newExec = ''; newPrime = false; showAdd = false;
+      newId = ''; newName = ''; newExec = ''; newPrime = false; closeAdd();
       await refresh();
     } catch (e) {
-      error = String(e);
+      modalError = String(e);
     }
   }
 
@@ -154,7 +160,7 @@
   });
 
   function onKeydown(event: KeyboardEvent) {
-    if (showAdd && event.key === 'Escape') showAdd = false;
+    if (showAdd && event.key === 'Escape') closeAdd();
   }
 
   onMount(refresh);
@@ -180,7 +186,7 @@
           <option value="name">A–Z</option>
         </select>
       </div>
-      <button onclick={() => (showAdd = !showAdd)} aria-haspopup="dialog">
+      <button onclick={() => { modalError = ''; showAdd = !showAdd; }} aria-haspopup="dialog">
         <Plus size={15} aria-hidden="true" /> Add shortcut
       </button>
       <button onclick={refresh} disabled={loading} aria-busy={loading}>
@@ -210,10 +216,13 @@
           <h3 id="shortcut-dialog-title">New shortcut</h3>
           <p class="muted" id="shortcut-dialog-help">Runs an argv command in the container, without a shell.</p>
         </div>
-        <button class="icon-btn" aria-label="Close new shortcut dialog" onclick={() => (showAdd = false)}>
+        <button class="icon-btn" aria-label="Close new shortcut dialog" onclick={closeAdd}>
           <X size={15} aria-hidden="true" />
         </button>
       </div>
+      {#if modalError}
+        <div class="error-banner" role="alert">{modalError}</div>
+      {/if}
       <form onsubmit={(e) => { e.preventDefault(); addCustom(); }}>
         <div class="form-row">
           <label for="shortcut-id">ID</label>
@@ -232,7 +241,7 @@
           <label class="check-label" for="shortcut-prime">
             <input id="shortcut-prime" type="checkbox" bind:checked={newPrime} /> Prime
           </label>
-          <button type="button" onclick={() => (showAdd = false)}>Cancel</button>
+          <button type="button" onclick={closeAdd}>Cancel</button>
           <button type="submit" class="primary"><Plus size={15} aria-hidden="true" /> Save</button>
         </div>
       </form>

@@ -269,6 +269,12 @@
     cfg.shared_folders = cfg.shared_folders.filter((_, i) => i !== idx);
   }
 
+  function closeApply() {
+    showApply = false;
+    error = '';
+    sensitiveWarnings = [];
+  }
+
   function onModeChange(mode: Config['mode']) {
     if (!cfg) return;
     cfg.mode = mode;
@@ -283,10 +289,10 @@
       cfg.sandbox.no_new_privileges = false;
     } else if (mode === 'hardened') {
       cfg.sandbox.network = 'disabled';
-      cfg.sandbox.allow_wayland = false;
-      cfg.sandbox.allow_x11 = false;
-      cfg.sandbox.allow_audio = false;
-      cfg.sandbox.allow_gpu = false;
+      cfg.sandbox.allow_wayland = true;
+      cfg.sandbox.allow_x11 = true;
+      cfg.sandbox.allow_audio = true;
+      cfg.sandbox.allow_gpu = true;
       cfg.sandbox.read_only_rootfs = true;
       cfg.sandbox.drop_all_caps = true;
       cfg.sandbox.no_new_privileges = true;
@@ -300,7 +306,7 @@
   });
 
   function onKeydown(event: KeyboardEvent) {
-    if (showApply && event.key === 'Escape' && !applying) showApply = false;
+    if (showApply && event.key === 'Escape' && !applying) closeApply();
   }
 
   onMount(load);
@@ -700,7 +706,7 @@
       >
         <div class="dialog-head between">
           <h3 id="apply-dialog-title">Apply config and recreate container</h3>
-          <button class="icon-btn" aria-label="Close apply dialog" onclick={() => (showApply = false)} disabled={applying}>
+          <button class="icon-btn" aria-label="Close apply dialog" onclick={closeApply} disabled={applying}>
             <X size={15} aria-hidden="true" />
           </button>
         </div>
@@ -728,7 +734,7 @@
           <input id="confirm-name" bind:value={confirmName} placeholder={cfg.container_name} />
         </label>
         <div class="dialog-actions">
-          <button onclick={() => (showApply = false)} disabled={applying}>Cancel</button>
+          <button onclick={closeApply} disabled={applying}>Cancel</button>
           <button class="danger" onclick={applyAndRecreate} disabled={applying || confirmName.trim() !== cfg.container_name || (sensitiveWarnings.length > 0 && !confirmSensitive)}>
             {applying ? 'Applying...' : 'Apply & Recreate'}
           </button>

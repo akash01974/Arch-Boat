@@ -20,10 +20,14 @@
   let dialogEl = $state<HTMLDivElement>();
 
   async function refreshManifest() {
+    busy = true;
+    error = '';
     try {
       manifest = await api.getPackagesManifest();
     } catch (e) {
       error = String(e);
+    } finally {
+      busy = false;
     }
   }
 
@@ -47,6 +51,7 @@
     error = '';
     try {
       manifest = await api.installPacman([name]);
+      pacmanResults = pacmanResults.map((p) => (p.name === name ? { ...p, installed: true } : p));
     } catch (e) {
       error = String(e);
     } finally {
@@ -59,6 +64,7 @@
     error = '';
     try {
       manifest = await api.removePackage([name]);
+      pacmanResults = pacmanResults.map((p) => (p.name === name ? { ...p, installed: false } : p));
     } catch (e) {
       error = String(e);
     } finally {

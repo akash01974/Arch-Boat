@@ -9,7 +9,15 @@
   let message = $state('');
   let error = $state('');
   let purge: HTMLDialogElement;
-  let { openDesktop, openSetup }: { openDesktop: () => void; openSetup: () => void } = $props();
+  let {
+    openDesktop,
+    openSetup,
+    onStatusChange,
+  }: {
+    openDesktop: () => void;
+    openSetup: () => void;
+    onStatusChange?: () => void;
+  } = $props();
   import { Monitor, Terminal, RefreshCw, Play, Plus, Square, Cpu, MemoryStick, HardDrive, ArrowUpCircle, Trash2 } from "@lucide/svelte";
   let confirmText = $state('');
 
@@ -54,6 +62,7 @@
     try {
       message = await api.lifecycleAction(action);
       await refresh();
+      onStatusChange?.();
     } catch (e) {
       error = String(e);
     } finally {
@@ -70,6 +79,7 @@
       purge.close();
       confirmText = '';
       await refresh();
+      onStatusChange?.();
     } catch (e) {
       error = String(e);
     } finally {

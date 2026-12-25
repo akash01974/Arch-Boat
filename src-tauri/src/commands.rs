@@ -193,10 +193,12 @@ pub async fn setup_create(
 
 #[tauri::command]
 pub async fn apply_config_and_recreate(
+    bridge: tauri::State<'_, DesktopBridgeState>,
     cfg: Config,
     confirm_sensitive: bool,
     confirm_name: String,
 ) -> Result<String, String> {
+    let bridge_state = bridge.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (paths, old) = load_paths_and_cfg()?;
         if confirm_name.trim() != old.container_name {
@@ -232,7 +234,14 @@ pub async fn apply_config_and_recreate(
         next.sandbox.memory_limit = archboat_core::config::normalize_memory_limit(&next.sandbox.memory_limit);
         next.app_scale_percent = archboat_core::config::normalize_app_scale(next.app_scale_percent);
         next.desktop.scale_percent = archboat_core::config::normalize_display_scale(next.desktop.scale_percent);
+        if next.mode.is_sandbox() {
+            validate_sandbox_config(&next.sandbox).map_err(|e| e.to_string())?;
+        }
+        desktop_session::validate_desktop_selection(&next).map_err(|e| e.to_string())?;
         next.save(&paths.config_file).map_err(|e| e.to_string())?;
+
+        // Disconnect any active VNC session cleanly before stopping/recreating the container.
+        desktop_bridge::disconnect(&bridge_state);
 
         // Apply by restarting/reconciling (preserves rootfs via snapshot+rollback), not reset-to-base.
         let opts = StartOptions { restart_if_stale: true, ..Default::default() };

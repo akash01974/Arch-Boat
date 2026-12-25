@@ -27,6 +27,8 @@
   let frameWidth = $state(0);
   let frameHeight = $state(0);
   let isolated = $state(false);
+  let hardened = $state(false);
+  let confirmRecreate = $state(false);
   let containerExists = $state(true);
   let needsRecreation = $state(false);
   const density = $derived(devicePixelRatio.current ?? 1);
@@ -183,6 +185,7 @@
       throw e;
     }
     needsRecreation = false;
+    confirmRecreate = false;
   }
 
   function resetClipboard() {
@@ -327,6 +330,10 @@
         clearTimeout(connectTimer);
         resetClipboard();
         hideToolbar();
+        if (passthroughActive) {
+          passthroughActive = false;
+          void api.desktopSetPassthrough(false).catch(() => {});
+        }
         localCursor = false;
         const detail = (ev as CustomEvent<{ clean?: boolean }>).detail;
         connected = false;
@@ -570,14 +577,20 @@
     isFullscreen = fullscreen;
     onFullscreenChange?.(isFullscreen);
 
-    const { desktop, mode } = await api.getConfig();
-    if (destroyed) return;
-    wm = desktop.wm;
-    isolated = mode === 'isolated';
-    usePrime = desktop.use_prime;
-    renderNode = desktop.render_node;
-    customPackages = desktop.custom_packages.join(' ');
-    customCommand = JSON.stringify(desktop.custom_command);
+    try {
+      const { desktop, mode } = await api.getConfig();
+      if (destroyed) return;
+      wm = desktop.wm;
+      isolated = mode === 'isolated';
+      hardened = mode === 'hardened';
+      usePrime = desktop.use_prime;
+      renderNode = desktop.render_node;
+      customPackages = desktop.custom_packages.join(' ');
+      customCommand = JSON.stringify(desktop.custom_command);
+    } catch (e) {
+      if (destroyed) return;
+      error = String(e);
+    }
     const s = await refreshStatus();
     if (s?.running && s.socket_ready && s.healthy) {
       void connectDisplay();
@@ -720,15 +733,26 @@
       {#if needsRecreation}
         <div class="row" style="margin: 0 0 10px;">
           <p class="session-warning" style="margin: 0;">
-            Container configuration or display mounts changed. Recreate to apply (preserves archboat-home and creates a rollback snapshot).
+            Container configuration or display mounts changed. Recreating closes running apps (preserves archboat-home and creates a rollback snapshot).
           </p>
-          <button
-            class="primary"
-            disabled={busy}
-            onclick={() => runDesktopAction('Container recreated', recreateContainer, true)}
-          >
-            Recreate container
-          </button>
+          {#if confirmRecreate}
+            <button
+              class="danger"
+              disabled={busy}
+              onclick={() => runDesktopAction('Container recreated', recreateContainer, true)}
+            >
+              Confirm recreate
+            </button>
+            <button disabled={busy} onclick={() => (confirmRecreate = false)}>Cancel</button>
+          {:else}
+            <button
+              class="primary"
+              disabled={busy}
+              onclick={() => (confirmRecreate = true)}
+            >
+              Recreate container
+            </button>
+          {/if}
         </div>
       {/if}
       {#if status?.health_issue}
@@ -764,13 +788,17 @@
             <input aria-label="Startup argument array" placeholder='["mywm"]' bind:value={customCommand} />
           {/if}
           {#if !status?.running}
-            <button
-              class="primary"
-              disabled={busy}
-              onclick={() => runDesktopAction('Desktop installed', installSelected, false, `Installing ${wm} packages via pacman — this may take a few minutes…`)}
-            >
-              {busy ? 'Installing…' : `Install ${wm}`}
-            </button>
+            {#if hardened}
+              <span class="muted">Switch to Normal or Isolated mode to install desktop packages.</span>
+            {:else}
+              <button
+                class="primary"
+                disabled={busy}
+                onclick={() => runDesktopAction('Desktop installed', installSelected, false, `Installing ${wm} packages via pacman — this may take a few minutes…`)}
+              >
+                {busy ? 'Installing…' : `Install ${wm}`}
+              </button>
+            {/if}
           {/if}
           {#if status?.installed || status?.running}
             <button

@@ -25,6 +25,7 @@
     showResetModal = false;
     purgeHome = false;
     confirmVol = '';
+    error = '';
   }
   let dialogEl = $state<HTMLDivElement>();
 
@@ -66,10 +67,18 @@
     if (!cfg) return;
     cfg.mode = mode;
     const locked = mode === 'hardened';
+    const isolated = mode === 'isolated';
     Object.assign(cfg.sandbox, {
-      network: locked ? 'disabled' : mode === 'isolated' ? 'proxy_only' : 'bridge', read_only_rootfs: locked,
-      drop_all_caps: locked, add_caps: [], no_new_privileges: locked,
-      allow_wayland: false, allow_x11: false, allow_audio: false, allow_gpu: false,
+      network: locked ? 'disabled' : isolated ? 'proxy_only' : 'bridge',
+      read_only_rootfs: locked,
+      drop_all_caps: locked,
+      add_caps: [],
+      no_new_privileges: locked,
+      // Match SandboxConfig::default() (Hardened preserves host desktop/audio/GPU) vs isolated_default() (none).
+      allow_wayland: !isolated,
+      allow_x11: !isolated,
+      allow_audio: !isolated,
+      allow_gpu: !isolated,
     });
     await applyModeAndSandbox();
   }
@@ -273,6 +282,21 @@
           </label>
         </span>
       </div>
+
+      {#if cfg.mode === 'hardened'}
+        <div class="row-item">
+          <span class="row-text">
+            <strong>Host Integrations (Hardened)</strong>
+            <span class="muted">Disable individual host sockets/devices to tighten the Hardened attack surface</span>
+          </span>
+          <span class="row-control" style="flex-wrap: wrap;">
+            <label class="check-label"><input type="checkbox" bind:checked={cfg.sandbox.allow_wayland} /> Wayland</label>
+            <label class="check-label"><input type="checkbox" bind:checked={cfg.sandbox.allow_x11} /> X11</label>
+            <label class="check-label"><input type="checkbox" bind:checked={cfg.sandbox.allow_audio} /> Audio</label>
+            <label class="check-label"><input type="checkbox" bind:checked={cfg.sandbox.allow_gpu} /> GPU</label>
+          </span>
+        </div>
+      {/if}
     </div>
   </section>
 
@@ -324,11 +348,11 @@
         <span class="row-control">
           <span
             class="badge"
-            class:pass={chk.status === 'Pass'}
-            class:warn={chk.status === 'Warn'}
-            class:fail={chk.status === 'Fail'}
+            class:pass={chk.status === 'pass'}
+            class:warn={chk.status === 'warn'}
+            class:fail={chk.status === 'fail'}
           >
-            {chk.status === 'NotApplicable' ? 'N/A' : chk.status.toUpperCase()}
+            {chk.status === 'not_applicable' ? 'N/A' : chk.status.toUpperCase()}
           </span>
         </span>
       </div>
