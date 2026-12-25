@@ -312,6 +312,10 @@ export const api = {
     invoke<void>('desktop_set_resolution', { resolution }),
   desktopSetScale: (scalePercent: number) =>
     invoke<number>('desktop_set_scale', { scalePercent }),
+  desktopPassthroughStatus: () =>
+    invoke<{ available: boolean; active: boolean }>('desktop_passthrough_status'),
+  desktopSetPassthrough: (enabled: boolean) =>
+    invoke<boolean>('desktop_set_passthrough', { enabled }),
   desktopSetPrime: (usePrime: boolean) => invoke<void>('desktop_set_prime', { usePrime }),
   desktopInitialTab: () => invoke<'desktop' | 'dashboard'>('desktop_initial_tab'),
   desktopConnection: (onData: (data: ArrayBuffer) => void, onError: (reason: string) => void) => {

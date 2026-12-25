@@ -794,6 +794,79 @@ pub async fn desktop_set_scale(scale_percent: u16) -> Result<u16, String> {
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Serialize)]
+pub struct PassthroughStatus {
+    pub available: bool,
+    pub active: bool,
+}
+
+fn query_hyprland_submap() -> Option<String> {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let out = std::process::Command::new("hyprctl")
+        .arg("submap")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[tauri::command]
+pub async fn desktop_passthrough_status() -> Result<PassthroughStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let Some(submap) = query_hyprland_submap() else {
+            return Ok(PassthroughStatus {
+                available: false,
+                active: false,
+            });
+        };
+        Ok(PassthroughStatus {
+            available: true,
+            active: submap == "archboat-passthrough",
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn desktop_set_passthrough(enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            return Err("Host Hyprland session not detected.".to_string());
+        }
+        let lua = if enabled {
+            "if archboat_set_passthrough then archboat_set_passthrough(true, false) else hl.dispatch(hl.dsp.submap('archboat-passthrough')) end"
+        } else {
+            "if archboat_set_passthrough then archboat_set_passthrough(false, false) else hl.dispatch(hl.dsp.submap('reset')) end"
+        };
+        let out = std::process::Command::new("hyprctl")
+            .args(["eval", lua])
+            .output()
+            .map_err(|e| format!("Failed to run hyprctl: {e}"))?;
+        if !out.status.success() {
+            // Fallback for classic Hyprland config syntax (non-Lua)
+            let target = if enabled { "archboat-passthrough" } else { "reset" };
+            let fallback = std::process::Command::new("hyprctl")
+                .args(["dispatch", "submap", target])
+                .output()
+                .map_err(|e| format!("Failed to switch Hyprland submap: {e}"))?;
+            if !fallback.status.success() {
+                let err = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    "Unable to toggle Hyprland keybind passthrough.".to_string()
+                } else {
+                    err
+                });
+            }
+        }
+        Ok(query_hyprland_submap().as_deref() == Some("archboat-passthrough"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn desktop_set_prime(use_prime: bool) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {

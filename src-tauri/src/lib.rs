@@ -66,6 +66,8 @@ pub fn run() {
             commands::desktop_restart,
             commands::desktop_set_resolution,
             commands::desktop_set_scale,
+            commands::desktop_passthrough_status,
+            commands::desktop_set_passthrough,
             commands::desktop_set_prime,
             commands::desktop_terminal,
             commands::desktop_connect,

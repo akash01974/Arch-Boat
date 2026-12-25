@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import { Maximize, Minimize, SlidersHorizontal, RefreshCw, Unplug, Keyboard, Clipboard } from '@lucide/svelte';
+  import { Maximize, Minimize, SlidersHorizontal, RefreshCw, Unplug, Keyboard, Clipboard, Lock, Unlock } from '@lucide/svelte';
   import { devicePixelRatio } from 'svelte/reactivity/window';
   import { matchResolution, pixelLayout } from '../lib/desktopPixels';
   import { RfbTransport } from '../lib/rfbTransport';
@@ -44,6 +44,8 @@
   let localCursor = $state(false);
   let preferLocalCursor = $state(true);
   let smooth = $state(false);
+  let passthroughAvailable = $state(false);
+  let passthroughActive = $state(false);
   let destroyed = false;
   let connectTimer: ReturnType<typeof setTimeout> | undefined;
   let desktopTitle = $state('');
@@ -52,9 +54,35 @@
   let toolbarTimer: ReturnType<typeof setTimeout> | undefined;
   const overlay = $derived(isFullscreen && connected);
 
+  async function syncPassthrough() {
+    try {
+      const st = await api.desktopPassthroughStatus();
+      passthroughAvailable = st.available;
+      passthroughActive = st.active;
+    } catch {
+      passthroughAvailable = false;
+      passthroughActive = false;
+    }
+  }
+
+  async function togglePassthrough() {
+    const next = !passthroughActive;
+    error = '';
+    try {
+      passthroughActive = await api.desktopSetPassthrough(next);
+      if (passthroughActive) {
+        if (overlay) hideToolbar();
+        rfb?.focus();
+      }
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   function revealToolbar() {
     clearTimeout(toolbarTimer);
     toolbarOpen = true;
+    if (passthroughAvailable) void syncPassthrough();
   }
 
   function hideToolbar() {
@@ -179,6 +207,10 @@
     canvasObserver = undefined;
     frameWidth = frameHeight = 0;
     resetClipboard();
+    if (passthroughActive) {
+      passthroughActive = false;
+      void api.desktopSetPassthrough(false).catch(() => {});
+    }
     localCursor = false;
     hideToolbar();
     const previous = rfb;
@@ -519,13 +551,23 @@
     if (ev.ctrlKey && ev.shiftKey && ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
+      if (passthroughActive) {
+        passthroughActive = false;
+        void api.desktopSetPassthrough(false).catch(() => {});
+      }
       if (overlay) revealToolbar();
       releaseInput();
     }
   }
 
+  function handleWindowFocus() {
+    if (passthroughAvailable) void syncPassthrough();
+  }
+
   onMount(async () => {
     window.addEventListener('keydown', handleWindowKeydown, { capture: true });
+    window.addEventListener('focus', handleWindowFocus);
+    void syncPassthrough();
     const fullscreen = await api.desktopIsFullscreen().catch(() => false);
     if (destroyed) return;
     isFullscreen = fullscreen;
@@ -552,6 +594,10 @@
     connectSeq++;
     clearTimeout(toolbarTimer);
     window.removeEventListener('keydown', handleWindowKeydown, { capture: true });
+    window.removeEventListener('focus', handleWindowFocus);
+    if (passthroughActive) {
+      void api.desktopSetPassthrough(false).catch(() => {});
+    }
     if (isFullscreen) {
       void api.desktopSetFullscreen(false).catch(() => {});
       onFullscreenChange?.(false);
@@ -609,6 +655,17 @@
         {/if}
 
         {#if connected}
+          {#if passthroughAvailable}
+            <button
+              class:primary={passthroughActive}
+              aria-pressed={passthroughActive}
+              onclick={togglePassthrough}
+              title="Disable host Hyprland keybinds so all shortcuts go straight to ArchBoat (Super+Alt+P)"
+            >
+              {#if passthroughActive}<Lock size={15}/>{:else}<Unlock size={15}/>{/if}
+              {passthroughActive ? 'Host keys off' : 'Pass keys'}
+            </button>
+          {/if}
           <button
             onclick={releaseInput}
             title="Release keyboard/mouse capture (Ctrl+Shift+Esc)"
