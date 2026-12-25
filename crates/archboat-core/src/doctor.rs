@@ -929,7 +929,7 @@ pub fn evaluate_container_security_checks(
             matches!(
                 m.destination.as_str(),
                 "/tmp/runtime/wayland-0" | "/tmp/.X11-unix" | "/tmp/xauth" | "/tmp/runtime/pulse-dir"
-            )
+            ) || m.destination.starts_with("/tmp/.X11-unix/X")
         })
         .map(|m| format!("{} -> {} ({})", m.source, m.destination, if m.rw { "rw" } else { "ro" }))
         .collect();

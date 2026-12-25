@@ -236,13 +236,20 @@ pub fn sorted_dri_gids(session: &HostSession) -> Vec<u32> {
     set.into_iter().collect()
 }
 
+fn needs_render_node(cfg: &Config) -> bool {
+    cfg.mode == OperatingMode::Isolated
+        && cfg.desktop.enabled
+        && cfg.desktop.render_node
+        && cfg.desktop.wm.trim().eq_ignore_ascii_case("hyprland")
+}
+
 /// Compute a stable config/mount/DRI fingerprint to detect when container recreation is required.
 pub fn compute_config_hash(
     cfg: &Config,
     gpu_mode: GpuMode,
     dri_gids: &[u32],
     has_wayland: bool,
-    has_x11: bool,
+    x11_socket: Option<&Path>,
     has_pulse: bool,
     validated_folders: &[ValidatedFolder],
 ) -> String {
@@ -271,7 +278,7 @@ pub fn compute_config_hash(
             gpu_mode.as_str(),
             gids_str.join(","),
             has_wayland,
-            has_x11,
+            x11_socket.is_some(),
             has_pulse
         )
         .as_bytes(),
@@ -309,7 +316,15 @@ pub fn compute_config_hash(
             );
         }
     }
-    if cfg.mode == OperatingMode::Isolated && cfg.desktop.render_node {
+    // Single-file binds must be recreated if the host display number changes.
+    // The extra marker also migrates legacy directory mounts on the next start.
+    if let Some(socket) = x11_socket {
+        hasher.update(format!("x11-socket={};", socket.display()).as_bytes());
+    }
+    if cfg.mode == OperatingMode::Hardened && cfg.sandbox.read_only_rootfs {
+        hasher.update(b"private-machine-id=1;");
+    }
+    if needs_render_node(cfg) {
         hasher.update(b"renderD128=1;");
     }
     if cfg.desktop.enabled {
@@ -428,6 +443,8 @@ pub fn build_run_args_with_security(
         }
         if !isolated && sb.read_only_rootfs {
             args.push("--read-only".to_string());
+            let id = spec.xauth_dir.with_file_name("machine-id");
+            args.extend(["-v".into(), format!("{}:/etc/machine-id:ro", id.display())]);
             for tmpfs_spec in [
                 "/tmp:rw,nosuid,nodev".to_string(),
                 "/var/tmp:rw,nosuid,nodev".to_string(),
@@ -449,7 +466,7 @@ pub fn build_run_args_with_security(
         let value = if !proxy { "" } else if key.eq_ignore_ascii_case("no_proxy") { "localhost,127.0.0.1" } else { crate::sandbox_proxy::CONTAINER_PROXY_URL };
         args.extend(["-e".into(),format!("{key}={value}")]);
     }
-    if isolated && spec.config.desktop.render_node {
+    if needs_render_node(spec.config) {
         args.extend(["--device".into(), "/dev/dri/renderD128:/dev/dri/renderD128:rw".into()]);
     }
     let allow_gpu = !hardened || !isolated && spec.config.sandbox.allow_gpu;
@@ -489,9 +506,12 @@ pub fn build_run_args_with_security(
         }
     }
 
-    if allow_x11 && spec.session.display.is_some() {
-        args.push("-v".to_string());
-        args.push("/tmp/.X11-unix:/tmp/.X11-unix".to_string());
+    if let Some(socket) = spec.session.x11_mount().filter(|_| allow_x11) {
+        // Never share the directory where the private X server creates X99.
+        // --mount fails closed if Xwayland disappears during docker run.
+        let socket = socket.display();
+        args.push("--mount".into());
+        args.push(format!("type=bind,src={socket},dst={socket},readonly"));
         args.push("-v".to_string());
         args.push(format!("{}:/tmp/xauth:ro", spec.xauth_dir.display()));
     }
@@ -1253,7 +1273,14 @@ mod tests {
         assert!(joined.contains("--memory 10g"));
         assert!(joined.contains("--shm-size 2g"));
         assert!(joined.contains("archboat-home:/home/dev"));
-        assert!(joined.contains("/tmp/.X11-unix:/tmp/.X11-unix"));
+        assert!(!joined.contains("/tmp/.X11-unix:/tmp/.X11-unix"));
+        assert!(joined.contains("--mount type=bind,src=/tmp/.X11-unix/X1,dst=/tmp/.X11-unix/X1,readonly"));
+        let hash = |socket| compute_config_hash(&cfg, GpuMode::IntelOnly, &[], true, socket, true, &[]);
+        assert_ne!(hash(sess.x11_mount()), hash(Some(Path::new("/tmp/.X11-unix/X2"))));
+        let mut absent = sess.clone();
+        absent.x11_socket_exists = false;
+        let args = build_run_args(&RunSpec { session: &absent, ..spec }, "LEO").unwrap();
+        assert!(!args.join(" ").contains("/tmp/.X11-unix"));
         assert!(joined.contains("/run/user/1000/pulse:/tmp/runtime/pulse-dir"));
         assert!(joined.contains("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native"));
         assert!(joined.contains(&format!("{}:/tmp/runtime/wayland-0", wl_link.display())));
@@ -1442,7 +1469,7 @@ mod tests {
             GpuMode::Nvidia,
             &[983, 987],
             true,
-            true,
+            sess.x11_mount(),
             true,
             std::slice::from_ref(&folder),
         );
@@ -1472,6 +1499,7 @@ mod tests {
         assert!(joined.contains("--security-opt no-new-privileges:true"));
         assert!(joined.contains("--security-opt apparmor=docker-default"));
         assert!(joined.contains("--read-only"));
+        assert!(joined.contains("/archboat/machine-id:/etc/machine-id:ro"));
         assert!(joined.contains("--pids-limit 256"));
         assert!(joined.contains("--memory 4g"));
         assert!(joined.contains("--cpus 2"));
@@ -1504,7 +1532,7 @@ mod tests {
             GpuMode::Nvidia,
             &[983, 987],
             true,
-            true,
+            sess.x11_mount(),
             true,
             std::slice::from_ref(&folder),
         );
@@ -1541,6 +1569,32 @@ mod tests {
     }
 
     #[test]
+    fn render_node_grant_tracks_only_the_selected_isolated_hyprland_desktop() {
+        let mut cfg = Config {
+            mode: OperatingMode::Isolated,
+            sandbox: crate::security::SandboxConfig::isolated_default(),
+            ..Default::default()
+        };
+        let sess = sample_session();
+        let mounts_gpu = |cfg: &Config| {
+            let spec = RunSpec {
+                config: cfg, image_ref: "archboat:latest", role: "test", instance: "archboat",
+                gpu_mode: GpuMode::IntelOnly, commit_count: 0, config_hash: "test",
+                wayland_symlink: None, xauth_dir: Path::new("/example/x"), desktop_dir: None,
+                session: &sess, validated_folders: &[], extra_env: &[],
+            };
+            build_run_args(&spec, "guest").unwrap().join(" ").contains("renderD128")
+        };
+        cfg.desktop.render_node = true;
+        cfg.desktop.enabled = true;
+        assert!(!mounts_gpu(&cfg));
+        cfg.desktop.wm = "hyprland".into();
+        assert!(mounts_gpu(&cfg));
+        cfg.desktop.enabled = false;
+        assert!(!mounts_gpu(&cfg));
+    }
+
+    #[test]
     fn test_docker_cli_rejects_prune_commands() {
         let err = DockerCli::run_capture(&["system".to_string(), "prune".to_string(), "-f".to_string()]);
         assert!(err.is_err());
@@ -1556,13 +1610,13 @@ mod tests {
         let xauth_dir = PathBuf::from("/home/akash/.local/share/archboat/x");
 
         let hash_disabled =
-            compute_config_hash(&cfg, GpuMode::IntelOnly, &[983], true, true, true, &[]);
+            compute_config_hash(&cfg, GpuMode::IntelOnly, &[983], true, sess.x11_mount(), true, &[]);
 
         // Changing resolution/use_prime while disabled must not alter hash.
         cfg.desktop.resolution = "1920x1080".to_string();
         cfg.desktop.use_prime = true;
         let hash_disabled_2 =
-            compute_config_hash(&cfg, GpuMode::IntelOnly, &[983], true, true, true, &[]);
+            compute_config_hash(&cfg, GpuMode::IntelOnly, &[983], true, sess.x11_mount(), true, &[]);
         assert_eq!(hash_disabled, hash_disabled_2);
 
         // Disabled -> no desktop mount.
@@ -1587,7 +1641,7 @@ mod tests {
         // Enabled -> hash changes, and mount is present in both Normal and Hardened modes.
         cfg.desktop.enabled = true;
         let hash_enabled =
-            compute_config_hash(&cfg, GpuMode::IntelOnly, &[983], true, true, true, &[]);
+            compute_config_hash(&cfg, GpuMode::IntelOnly, &[983], true, sess.x11_mount(), true, &[]);
         assert_ne!(hash_disabled, hash_enabled);
 
         let expected_mount = format!("{}:/tmp/runtime/desktop", desktop_dir.display());

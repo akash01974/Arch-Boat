@@ -250,13 +250,34 @@ enum DesktopAction {
         command: Vec<String>,
     },
     /// Install selected desktop packages inside the container
-    Install,
+    Install {
+        /// Allow recreating or restarting a stale container, closing its running applications
+        #[arg(long)]
+        restart_if_stale: bool,
+    },
     /// Start the selected desktop session
-    Start,
+    Start {
+        /// Allow recreating or restarting a stale container, closing its running applications
+        #[arg(long)]
+        restart_if_stale: bool,
+    },
     /// Stop the virtual desktop session
     Stop,
     /// Restart the virtual desktop session
-    Restart,
+    Restart {
+        /// Allow recreating or restarting a stale container, closing its running applications
+        #[arg(long)]
+        restart_if_stale: bool,
+    },
+    /// Run an application in the private desktop (after --), optionally overriding app PRIME
+    Exec {
+        #[arg(long, conflicts_with="no_prime")]
+        prime: bool,
+        #[arg(long)]
+        no_prime: bool,
+        #[arg(last=true, required=true)]
+        command: Vec<String>,
+    },
     /// Show virtual desktop installation, runtime, GPU, and audio status
     Status,
     /// Disable desktop mode and remove desktop-packages.toml
@@ -345,7 +366,15 @@ fn format_desktop_status(st: &DesktopStatus) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "ArchBoat Desktop Status");
     let _ = writeln!(out, "  Installed:    {}", st.installed);
+    let _ = writeln!(out, "  Manifest current: {}", st.manifest_current);
     let _ = writeln!(out, "  Running:      {}", st.running);
+    let _ = writeln!(out, "  Healthy:      {}", st.healthy);
+    if let Some(wm) = &st.active_wm {
+        let _ = writeln!(out, "  Active WM:    {wm}");
+    }
+    if let Some(reason) = &st.health_issue {
+        let _ = writeln!(out, "  Issue:        {reason}");
+    }
     let _ = writeln!(out, "  Socket ready: {}", st.socket_ready);
     if let Some(sock) = &st.host_socket_path {
         let _ = writeln!(out, "  Host socket:  {}", sock.display());
@@ -1012,17 +1041,45 @@ fn handle_sandbox_action(paths: &Paths, cfg: &mut Config, action: SandboxAction)
     }
 }
 
+fn run_desktop_operation(
+    restart_if_stale: bool,
+    mut operation: impl FnMut(&StartOptions) -> archboat_core::Result<()>,
+) -> archboat_core::Result<()> {
+    let mut opts = StartOptions { restart_if_stale, ..Default::default() };
+    match operation(&opts) {
+        Err(ArchBoatError::ConfirmationRequired(name, message)) if !restart_if_stale => {
+            if io::stdin().is_terminal() {
+                eprintln!("{message}");
+                if prompt_line("Restart the container and continue? [y/N] ")
+                    .is_some_and(|s| matches!(s.to_lowercase().as_str(), "y" | "yes"))
+                {
+                    opts.restart_if_stale = true;
+                    return operation(&opts);
+                }
+            }
+            Err(ArchBoatError::ConfirmationRequired(name, format!("{message} To approve this operation, pass --restart-if-stale.")))
+        }
+        result => result,
+    }
+}
+
 fn handle_desktop_action(paths: &Paths, cfg: &mut Config, action: DesktopAction) -> ExitCode {
     match action {
         DesktopAction::Wm { name, packages, command, render_node } => {
-            if name == "custom" && (command.first().is_none_or(|c| c.is_empty() || c.starts_with('-')) || packages::validate_pkg_names(&packages).is_err()) {
-                eprintln!("Use desktop wm custom --packages pkg1,pkg2 -- executable [args...]");
+            if name != "custom" && (!packages.is_empty() || !command.is_empty()) {
+                eprintln!("Only a custom desktop accepts --packages and a startup command.");
                 return ExitCode::FAILURE;
             }
-            cfg.desktop.wm = name;
-            cfg.desktop.render_node = render_node;
-            cfg.desktop.custom_packages = packages;
-            cfg.desktop.custom_command = command;
+            let mut next = cfg.clone();
+            next.desktop.wm = name;
+            next.desktop.render_node = render_node;
+            next.desktop.custom_packages = packages;
+            next.desktop.custom_command = command;
+            if let Err(e) = desktop_session::check_desktop_switch(cfg, &next) {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+            *cfg = next;
             if let Err(e) = cfg.save(&paths.config_file) {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;
@@ -1030,7 +1087,7 @@ fn handle_desktop_action(paths: &Paths, cfg: &mut Config, action: DesktopAction)
             println!("Selected {}. Run archboat desktop install, then desktop start.",cfg.desktop.wm);
             ExitCode::SUCCESS
         }
-        DesktopAction::Install => match desktop_session::install_desktop(paths, cfg) {
+        DesktopAction::Install { restart_if_stale } => match run_desktop_operation(restart_if_stale, |opts| desktop_session::install_desktop_with_options(paths, cfg, opts)) {
             Ok(()) => {
                 println!(
                     "Installed desktop environment (resolution={}).",
@@ -1043,30 +1100,22 @@ fn handle_desktop_action(paths: &Paths, cfg: &mut Config, action: DesktopAction)
                 ExitCode::FAILURE
             }
         },
-        DesktopAction::Start => match desktop_session::start_desktop(paths, cfg).or_else(|err| {
-            if let ArchBoatError::ConfirmationRequired(_, ref message) = err {
-                eprintln!("{message}");
-                if prompt_line("Restart container and start desktop? [y/N]: ")
-                    .is_some_and(|s| matches!(s.to_lowercase().as_str(), "y" | "yes")) {
-                    lifecycle::start(paths, cfg, &StartOptions { restart_if_stale: true, ..Default::default() })?;
-                    return desktop_session::start_desktop(paths, cfg);
+        DesktopAction::Start { restart_if_stale } | DesktopAction::Restart { restart_if_stale } => {
+            let restart = matches!(action, DesktopAction::Restart { .. });
+            match run_desktop_operation(restart_if_stale, |opts| {
+                desktop_session::start_desktop_with_options(paths, cfg, opts, restart)
+            }) {
+                Ok(()) => {
+                    println!("Desktop session {} ({}, resolution={}).",
+                        if restart { "restarted" } else { "started" }, cfg.desktop.wm, cfg.desktop.resolution);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Error starting desktop: {e}");
+                    ExitCode::FAILURE
                 }
             }
-            Err(err)
-        }) {
-            Ok(()) => {
-                println!(
-                    "Desktop session started ({}, resolution={}).",
-                    cfg.desktop.wm,
-                    cfg.desktop.resolution
-                );
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("Error starting desktop: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         DesktopAction::Stop => match desktop_session::stop_desktop(cfg) {
             Ok(()) => {
                 println!("Desktop session stopped.");
@@ -1077,20 +1126,16 @@ fn handle_desktop_action(paths: &Paths, cfg: &mut Config, action: DesktopAction)
                 ExitCode::FAILURE
             }
         },
-        DesktopAction::Restart => match desktop_session::restart_desktop(paths, cfg) {
-            Ok(()) => {
-                println!(
-                    "Desktop session restarted ({}, resolution={}).",
-                    cfg.desktop.wm,
-                    cfg.desktop.resolution
-                );
-                ExitCode::SUCCESS
+        DesktopAction::Exec { prime, no_prime, command } => {
+            let preference = (prime || no_prime).then_some(prime);
+            match desktop_session::exec_desktop_app(cfg, Some(&command), preference, false) {
+                Ok(code) => ExitCode::from(code as u8),
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(e) => {
-                eprintln!("Error restarting desktop: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         DesktopAction::Status => match desktop_session::desktop_status(paths, cfg) {
             Ok(st) => {
                 print!("{}", format_desktop_status(&st));
@@ -1612,12 +1657,17 @@ mod tests {
 
     #[test]
     fn test_cli_parses_desktop_subcommands() {
+        for action in ["start", "restart", "install"] {
+            Cli::try_parse_from(["archboat", "desktop", action, "--restart-if-stale"]).unwrap();
+        }
+        Cli::try_parse_from(["archboat", "desktop", "exec", "--no-prime", "--", "glxinfo", "-B"]).unwrap();
+        assert!(Cli::try_parse_from(["archboat", "desktop", "exec", "--prime", "--no-prime", "--", "glxinfo"]).is_err());
         assert!(matches!(
             Cli::try_parse_from(["archboat", "desktop", "install"])
                 .unwrap()
                 .command,
             Commands::Desktop {
-                action: DesktopAction::Install
+                action: DesktopAction::Install { restart_if_stale: false }
             }
         ));
         assert!(matches!(
@@ -1625,7 +1675,7 @@ mod tests {
                 .unwrap()
                 .command,
             Commands::Desktop {
-                action: DesktopAction::Start
+                action: DesktopAction::Start { restart_if_stale: false }
             }
         ));
         assert!(matches!(
@@ -1641,7 +1691,7 @@ mod tests {
                 .unwrap()
                 .command,
             Commands::Desktop {
-                action: DesktopAction::Restart
+                action: DesktopAction::Restart { restart_if_stale: false }
             }
         ));
         assert!(matches!(

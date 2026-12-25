@@ -30,6 +30,9 @@ pub struct RuntimeMountState {
     pub wayland_target: Option<PathBuf>,
     pub wayland_dev: Option<u64>,
     pub wayland_ino: Option<u64>,
+    pub x11_target: Option<PathBuf>,
+    pub x11_dev: Option<u64>,
+    pub x11_ino: Option<u64>,
     pub pulse_dir: Option<PathBuf>,
     pub pulse_dir_dev: Option<u64>,
     pub pulse_dir_ino: Option<u64>,
@@ -41,6 +44,7 @@ pub enum StaleMountReason {
     WaylandReplacedSamePath(PathBuf),
     WaylandSwitchedNewPath { old: PathBuf, new: PathBuf },
     WaylandSocketGone(PathBuf),
+    X11SocketReplaced(PathBuf),
     PulseDirRecreated(PathBuf),
 }
 
@@ -58,6 +62,9 @@ impl std::fmt::Display for StaleMountReason {
             ),
             StaleMountReason::WaylandSocketGone(p) => {
                 write!(f, "Wayland socket '{}' is no longer active", p.display())
+            }
+            StaleMountReason::X11SocketReplaced(p) => {
+                write!(f, "X11 socket '{}' changed while running", p.display())
             }
             StaleMountReason::PulseDirRecreated(p) => write!(
                 f,
@@ -261,7 +268,12 @@ pub fn capture_runtime_mount_state(session: &HostSession) -> RuntimeMountState {
         (None, None, None)
     };
 
+    let x11_target = session.x11_mount().map(Path::to_path_buf);
+    let (x11_dev, x11_ino) = x11_target.as_deref().map(stat_dev_ino).unwrap_or_default();
     RuntimeMountState {
+        x11_target,
+        x11_dev,
+        x11_ino,
         wayland_target,
         wayland_dev,
         wayland_ino,
@@ -293,6 +305,14 @@ pub fn detect_stale_mount(
             _ => {
                 return Some(StaleMountReason::WaylandSocketGone(old_wl.clone()));
             }
+        }
+    }
+
+    if let Some(old_x11) = &saved.x11_target {
+        if live.x11_mount() != Some(old_x11.as_path())
+            || stat_dev_ino(old_x11) != (saved.x11_dev, saved.x11_ino)
+        {
+            return Some(StaleMountReason::X11SocketReplaced(old_x11.clone()));
         }
     }
 
@@ -663,16 +683,24 @@ fn validate_all_shared_folders(cfg: &Config) -> Result<Vec<ValidatedFolder>> {
 
 fn resolve_session(cfg: &Config, override_sess: Option<&HostSession>) -> HostSession {
     let mut session = override_sess.cloned().unwrap_or_else(detect_host_session);
-    if cfg.mode == crate::security::OperatingMode::Isolated {
+    let isolated = cfg.mode == crate::security::OperatingMode::Isolated;
+    let sandbox = cfg.mode.is_sandbox();
+    if isolated || (sandbox && !cfg.sandbox.allow_wayland) {
         session.wayland_socket = None;
         session.wayland_socket_exists = false;
         session.wayland_display = None;
+    }
+    if isolated || (sandbox && !cfg.sandbox.allow_x11) {
         session.xauthority = None;
         session.display = None;
         session.x11_socket = None;
         session.x11_socket_exists = false;
+    }
+    if isolated || (sandbox && !cfg.sandbox.allow_audio) {
         session.pulse_socket = None;
         session.pulse_socket_exists = false;
+    }
+    if isolated || (sandbox && !cfg.sandbox.allow_gpu) {
         session.dri_devices.clear();
     }
     session
@@ -751,6 +779,7 @@ pub fn create_with_progress(
         build_base_image(cfg, base_role, opts.is_test && opts.minimal_test_image, progress)?;
     }
 
+    prepare_read_only_identity(paths, cfg)?;
     prepare_network(paths,cfg)?;
     ensure_managed_volume(cfg, vol_role)?;
 
@@ -777,7 +806,7 @@ pub fn create_with_progress(
         gpu_mode,
         &dri_gids,
         wl_mount.is_some(),
-        session.display.is_some(),
+        session.x11_mount(),
         session.pulse_socket_exists,
         &validated_folders,
     );
@@ -863,7 +892,7 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
             ArchBoatError::Environment("XDG_RUNTIME_DIR is not set".to_string())
         })?;
         let _ = wait_for_session_sockets(&rt, Duration::from_secs(30))?;
-        session = detect_host_session();
+        session = resolve_session(cfg, None);
     }
 
     let info = inspect_container(&cfg.container_name)?.ok_or_else(|| {
@@ -895,14 +924,15 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
         gpu_mode,
         &dri_gids,
         wl_mount.is_some(),
-        session.display.is_some(),
+        session.x11_mount(),
         session.pulse_socket_exists,
         &validated_folders,
     );
+    prepare_read_only_identity(paths, cfg)?;
     prepare_network(paths,cfg)?;
     let drift = needs_reconciliation(&info, &desired_hash);
 
-    if info.running {
+    if info.running && !drift {
         if let Some(saved) = load_runtime_mount_state(paths, &cfg.container_name) {
             if let Some(reason) = detect_stale_mount(&saved, &session) {
                 if opts.headless_menu {
@@ -935,7 +965,7 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
                 )?;
             }
         }
-        if !drift && !opts.force_fail_recreate_for_test {
+        if !opts.force_fail_recreate_for_test {
             initialize_runtime(cfg,opts.is_test)?;
             return Ok(session);
         }
@@ -1120,7 +1150,7 @@ pub fn status(paths: &Paths, cfg: &Config) -> Result<LifecycleStatus> {
         gpu_mode,
         &dri_gids,
         session.wayland_socket_exists,
-        session.display.is_some(),
+        session.x11_mount(),
         session.pulse_socket_exists,
         &validated,
     );
@@ -1645,12 +1675,44 @@ fn prepare_network(paths: &Paths, cfg: &Config) -> Result<()> {
     }
 }
 
+/// A read-only root cannot generate a D-Bus identity in place. Give the guest
+/// a stable, random ID independent of the host and the base image.
+fn prepare_read_only_identity(paths: &Paths, cfg: &Config) -> Result<()> {
+    if cfg.mode != crate::security::OperatingMode::Hardened || !cfg.sandbox.read_only_rootfs {
+        return Ok(());
+    }
+    let path = paths.data_dir.join("machine-id");
+    let prepare = || -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        fs::create_dir_all(&paths.data_dir)?;
+        if !path.try_exists()? {
+            let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?.replace('-', "");
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o444).open(&path)?;
+            file.write_all(uuid.as_bytes())?;
+        }
+        if !path.symlink_metadata()?.file_type().is_file() {
+            return Err(std::io::Error::other("expected a regular machine-id file"));
+        }
+        let id = fs::read_to_string(&path)?;
+        let id = id.trim_end();
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || id.bytes().all(|b| b == b'0')
+        {
+            return Err(std::io::Error::other("invalid guest machine-id"));
+        }
+        Ok(())
+    };
+    prepare().map_err(|source| ArchBoatError::Io { path, source })
+}
+
 fn initialize_runtime(cfg: &Config, minimal: bool) -> Result<()> {
     if minimal {return Ok(());}
-    if cfg.mode != crate::security::OperatingMode::Hardened {
-        DockerCli::run_capture(&["exec".into(),"-u".into(),"0".into(),cfg.container_name.clone(),"sh".into(),"-ec".into(),
-            "if ! test -s /etc/machine-id; then tr -d '-' </proc/sys/kernel/random/uuid > /etc/machine-id; fi".into()])?;
-    }
+    DockerCli::run_capture(&[
+        "exec".into(), "-u".into(), "0".into(), cfg.container_name.clone(),
+        "sh".into(), "-ec".into(), include_str!("init-runtime.sh").into(),
+    ])?;
     if cfg.mode.is_sandbox() && cfg.sandbox.network == crate::security::NetworkMode::ProxyOnly {
         DockerCli::run_capture(&["exec".into(),cfg.container_name.clone(),"sh".into(),"-ec".into(),
             "command -v socat >/dev/null || command -v python3 >/dev/null || { echo 'Proxy requires socat. Install socat using Bridge or rebuild the base image.' >&2; exit 1; }".into()])?;
@@ -1738,6 +1800,27 @@ mod tests {
     }
 
     #[test]
+    fn read_only_dbus_identity_is_private_stable_and_never_follows_symlinks() {
+        let dir = tempdir().unwrap();
+        let paths = Paths::from_roots(dir.path(), dir.path());
+        let file = paths.data_dir.join("machine-id");
+        let mut cfg = Config::default();
+        prepare_read_only_identity(&paths, &cfg).unwrap();
+        assert!(!file.exists());
+        cfg.mode = crate::security::OperatingMode::Hardened;
+        prepare_read_only_identity(&paths, &cfg).unwrap();
+        let id = fs::read_to_string(&file).unwrap();
+        assert_eq!(id.trim().len(), 32);
+        prepare_read_only_identity(&paths, &cfg).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), id);
+        let other = dir.path().join("other");
+        fs::rename(&file, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &file).unwrap();
+        assert!(prepare_read_only_identity(&paths, &cfg).is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), id);
+    }
+
+    #[test]
     fn test_stale_mount_detection_handles_wayland_same_new_and_pulse_dir() {
         let tmp = tempdir().unwrap();
         let rt = tmp.path().join("rt");
@@ -1768,6 +1851,17 @@ mod tests {
         let sess1 = make_sess(wl1.clone());
         let saved = capture_runtime_mount_state(&sess1);
         assert_eq!(detect_stale_mount(&saved, &sess1), None);
+
+        let mut x11 = sess1.clone();
+        let x = rt.join("X1");
+        let _old = UnixListener::bind(&x).unwrap();
+        x11.x11_socket = Some(x.clone());
+        x11.x11_socket_exists = true;
+        let x11_saved = capture_runtime_mount_state(&x11);
+        assert_eq!(detect_stale_mount(&x11_saved, &x11), None);
+        std::fs::remove_file(&x).unwrap();
+        let _new = UnixListener::bind(&x).unwrap();
+        assert!(detect_stale_mount(&x11_saved, &x11).is_some());
 
         drop(l_ps1);
         std::fs::remove_file(&ps).unwrap();

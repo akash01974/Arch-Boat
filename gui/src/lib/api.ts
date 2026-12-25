@@ -194,6 +194,10 @@ export interface AurPreview {
 
 export interface DesktopStatus {
   installed: boolean;
+  manifest_current: boolean;
+  healthy: boolean;
+  health_issue: string | null;
+  active_wm: string | null;
   running: boolean;
   socket_ready: boolean;
   host_socket_path: string | null;
@@ -213,6 +217,15 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+// A tab can be destroyed while its connect is in flight. Serialize only
+// lifecycle operations across mounts, keeping frame and input traffic independent.
+let bridgeQueue = Promise.resolve();
+function bridgeAction<T>(action: () => Promise<T>): Promise<T> {
+  const next = bridgeQueue.then(action);
+  bridgeQueue = next.then(() => {}, () => {});
+  return next;
 }
 
 export const api = {
@@ -274,6 +287,7 @@ export const api = {
   desktopStatus: () => invoke<DesktopStatus>('desktop_status'),
   desktopInstall: () => invoke<void>('desktop_install'),
   desktopUninstall: () => invoke<void>('desktop_uninstall'),
+  desktopTerminal: () => invoke<void>('desktop_terminal'),
   desktopStart: () => invoke<void>('desktop_start'),
   desktopStop: () => invoke<void>('desktop_stop'),
   desktopRestart: () => invoke<void>('desktop_restart'),
@@ -281,21 +295,31 @@ export const api = {
     invoke<void>('desktop_set_resolution', { resolution }),
   desktopSetPrime: (usePrime: boolean) => invoke<void>('desktop_set_prime', { usePrime }),
   desktopInitialTab: () => invoke<'desktop' | 'dashboard'>('desktop_initial_tab'),
-  desktopConnect: (onData: (bytes: Uint8Array) => void) => {
-    const channel = new Channel<number[] | Uint8Array>();
-    channel.onmessage = (msg) => {
-      if (msg instanceof Uint8Array) {
-        onData(msg);
-      } else if (Array.isArray(msg)) {
-        onData(new Uint8Array(msg));
-      } else if (msg && typeof msg === 'object' && 'buffer' in msg) {
-        onData(new Uint8Array(msg as ArrayBuffer));
+  desktopConnection: (onData: (data: ArrayBuffer) => void, onError: (reason: string) => void) => {
+    let consumed = 0;
+    const channel = new Channel<ArrayBuffer>((data) => {
+      if (!(data instanceof ArrayBuffer)) {
+        onError('Invalid desktop stream data');
+        return;
       }
+      onData(data);
+      // Release the Rust reader in batches. The receive window is 4 MiB.
+      consumed += data.byteLength;
+      if (consumed >= 512 * 1024) {
+        void invoke<void>('desktop_acknowledge', { id: channel.id, bytes: consumed })
+          .catch(err => onError(String(err)));
+        consumed = 0;
+      }
+    });
+    return {
+      connect: (localCursor: boolean) =>
+        bridgeAction(() => invoke<boolean>('desktop_connect', { channel, localCursor })),
+      send: (data: Uint8Array) => invoke<void>('desktop_send', data, {
+        headers: { 'X-ArchBoat-Channel': String(channel.id) },
+      }),
+      disconnect: () => bridgeAction(() => invoke<void>('desktop_disconnect', { id: channel.id })),
     };
-    return invoke<void>('desktop_connect', { channel });
   },
-  desktopSend: (bytes: number[]) => invoke<void>('desktop_send', { bytes }),
-  desktopDisconnect: () => invoke<void>('desktop_disconnect'),
   desktopSetFullscreen: (fullscreen: boolean) =>
     invoke<boolean>('desktop_set_fullscreen', { fullscreen }),
   desktopIsFullscreen: () => invoke<boolean>('desktop_is_fullscreen'),

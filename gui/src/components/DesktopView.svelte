@@ -1,8 +1,11 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { Maximize, Minimize, SlidersHorizontal, RefreshCw, Unplug, Keyboard, Clipboard } from '@lucide/svelte';
-  import type { RFBChannel } from '@novnc/novnc';
-  import RFB from '../lib/losslessRfb';
+  import { devicePixelRatio } from 'svelte/reactivity/window';
+  import { matchResolution, pixelLayout } from '../lib/desktopPixels';
+  import { RfbTransport } from '../lib/rfbTransport';
+  import type RFB from '@novnc/novnc';
+  import { loadRfb } from '../lib/loadRfb';
   import { api, type DesktopStatus } from '../lib/api';
 
   interface Props {
@@ -10,81 +13,36 @@
   }
   let { onFullscreenChange }: Props = $props();
 
-  const RESOLUTIONS = ['auto', 'native', '1280x800', '1366x768', '1600x900', '1920x1080'] as const;
-
-  class TauriChannelTransport implements RFBChannel {
-    binaryType: BinaryType = 'arraybuffer';
-    protocol = '';
-    readyState: number = WebSocket.CONNECTING;
-    onopen: ((ev: Event) => void) | null = null;
-    onmessage: ((ev: MessageEvent) => void) | null = null;
-    onclose: ((ev: CloseEvent) => void) | null = null;
-    onerror: ((ev: Event) => void) | null = null;
-
-    private sendQueue: Promise<void> = Promise.resolve();
-    // Set by cleanupRfb so a deliberate teardown can skip the backend disconnect IPC.
-    notifyBackend = true;
-
-    open() {
-      if (this.readyState === WebSocket.CONNECTING) {
-        this.readyState = WebSocket.OPEN;
-        this.onopen?.(new Event('open'));
-      }
-    }
-
-    pushBytes(bytes: Uint8Array) {
-      if (this.readyState === WebSocket.CLOSED || this.readyState === WebSocket.CLOSING) return;
-      if (this.readyState === WebSocket.CONNECTING) {
-        this.open();
-      }
-      const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-      this.onmessage?.(new MessageEvent('message', { data: copy }));
-    }
-
-    send(data: ArrayBuffer | ArrayBufferView | number[]) {
-      if (this.readyState !== WebSocket.OPEN) return;
-      let bytes: number[];
-      if (data instanceof Uint8Array) {
-        bytes = Array.from(data);
-      } else if (ArrayBuffer.isView(data)) {
-        bytes = Array.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-      } else if (data instanceof ArrayBuffer) {
-        bytes = Array.from(new Uint8Array(data));
-      } else {
-        bytes = Array.from(data);
-      }
-      this.sendQueue = this.sendQueue
-        .then(() => api.desktopSend(bytes))
-        .catch((err) => {
-          if (this.readyState === WebSocket.OPEN) {
-            this.onerror?.(new Event('error'));
-            this.fail(String(err));
-          }
-        });
-    }
-
-    fail(reason = 'Desktop bridge error') {
-      if (this.readyState === WebSocket.CLOSED) return;
-      this.readyState = WebSocket.CLOSED;
-      this.onclose?.(new CloseEvent('close', { wasClean: false, reason }));
-    }
-
-    close() {
-      if (this.readyState === WebSocket.CLOSED) return;
-      this.readyState = WebSocket.CLOSED;
-      if (this.notifyBackend) {
-        void api.desktopDisconnect().catch(() => {});
-      }
-      this.onclose?.(new CloseEvent('close', { wasClean: true }));
-    }
-  }
+  const RESOLUTIONS = ['1280x720', '1280x800', '1366x768', '1600x900', '1920x1080', '1920x1200', '2560x1440', '2560x1600', '3840x2160'];
 
   let status = $state<DesktopStatus | null>(null);
-  let selectedResolution = $state<string>('auto');
+  let wm = $state('xfce4');
+  let renderNode = $state(false);
+  let customPackages = $state('');
+  let customCommand = $state('[]');
+  let nativeSize = $state(false);
+  let viewWidth = $state(0);
+  let viewHeight = $state(0);
+  let frameWidth = $state(0);
+  let frameHeight = $state(0);
+  let isolated = $state(false);
+  let needsRecreation = $state(false);
+  const density = $derived(devicePixelRatio.current ?? 1);
+  const layout = $derived(pixelLayout(viewWidth, viewHeight, frameWidth, frameHeight, density, nativeSize));
+  const resolution = $derived(frameWidth && frameHeight ? frameWidth + 'x' + frameHeight : status?.resolution ?? '');
+  const matching = $derived(matchResolution(viewWidth, viewHeight, density));
+  const canConnect = $derived(status?.running ? status.socket_ready : status?.installed);
+  const activeWm = $derived(status?.active_wm || wm);
+  let canvasObserver: MutationObserver | undefined;
   let usePrime = $state(false);
   let busy = $state(false);
   let connecting = $state(false);
   let connected = $state(false);
+  let localCursor = $state(false);
+  let preferLocalCursor = $state(true);
+  let smooth = $state(false);
+  let destroyed = false;
+  let connectTimer: ReturnType<typeof setTimeout> | undefined;
   let desktopTitle = $state('');
   let isFullscreen = $state(false);
   let toolbarOpen = $state(false);
@@ -114,6 +72,17 @@
     const timer = setTimeout(() => { message = ''; }, 2400);
     return () => clearTimeout(timer);
   });
+
+  // noVNC only rescales on window resize; re-apply whenever our sized wrapper changes
+  // (initial framebuffer negotiation, Fit <-> 1:1 toggle, or opening Controls/Clipboard).
+  $effect(() => {
+    const w = layout?.width;
+    const h = layout?.height;
+    if (!connected || !w || !h) return;
+    void tick().then(() => {
+      if (rfb && connected) rfb.scaleViewport = true;
+    });
+  });
   let inputCaptured = $state(false);
   let showDetails = $state(false);
   let error = $state('');
@@ -128,11 +97,6 @@
   let clipboardSendText = $state('');
   let clipboardReceivedText = $state('');
 
-  let wm = $state('xfce4');
-  let renderNode = $state(false);
-  let customPackages = $state('');
-  let customCommand = $state('[]');
-
   async function installSelected() {
     const cfg = await api.getConfig();
     cfg.desktop.wm = wm;
@@ -143,35 +107,60 @@
         throw new Error('Enter a JSON array with the executable and its arguments.');
       }
       cfg.desktop.custom_command = argv;
-      cfg.desktop.custom_packages = customPackages.trim().split(/[,\s]+/);
+      cfg.desktop.custom_packages = customPackages.trim().split(/[,\s]+/).filter(Boolean);
+    } else {
+      cfg.desktop.custom_command = [];
+      cfg.desktop.custom_packages = [];
     }
     await api.saveConfig(cfg);
     if ((await api.getStatus()).needs_reconciliation) {
-      throw new Error('Desktop selection saved. Use Settings → Apply & Recreate to update device access, then install the desktop.');
+      needsRecreation = true;
+      throw new Error('Desktop selection saved. Click Recreate container to update mounts/device access, then install the desktop.');
     }
     await api.desktopInstall();
     if ((await api.getStatus()).needs_reconciliation) {
-      throw new Error('Desktop installed. Use Settings → Apply & Recreate to mount the private display socket before connecting.');
+      needsRecreation = true;
+      throw new Error('Desktop installed. Click Recreate container to mount the private display socket before connecting.');
     }
   }
 
   let screenEl: HTMLDivElement | null = null;
   let toolbarEl: HTMLDivElement | null = null;
   let rfb: RFB | null = null;
-  let transport: TauriChannelTransport | null = null;
+  let transport: RfbTransport | null = null;
 
   // Monotonic guard: a newer connect/disconnect invalidates in-flight connectDisplay runs.
   let connectSeq = 0;
 
   async function refreshStatus() {
     try {
-      const s = await api.desktopStatus();
+      const [s, containerStatus] = await Promise.all([
+        api.desktopStatus(),
+        api.getStatus().catch(() => null),
+      ]);
       status = s;
+      if (containerStatus) {
+        needsRecreation = containerStatus.needs_reconciliation;
+      }
       return s;
     } catch (e) {
       error = String(e);
       return null;
     }
+  }
+
+  async function recreateContainer() {
+    const cfg = await api.getConfig();
+    try {
+      await api.applyConfigAndRecreate(cfg, false, cfg.container_name);
+    } catch (e) {
+      const msg = String(e);
+      if (msg.includes('SENSITIVE_FOLDERS|')) {
+        throw new Error('Sensitive shared folders require confirmation in Settings → Apply & Recreate.');
+      }
+      throw e;
+    }
+    needsRecreation = false;
   }
 
   function resetClipboard() {
@@ -180,19 +169,22 @@
     showClipboard = shareText = false;
   }
 
-  function cleanupRfb(skipBackendDisconnect = false) {
+  function cleanupRfb() {
+    clearTimeout(connectTimer);
+    canvasObserver?.disconnect();
+    canvasObserver = undefined;
+    frameWidth = frameHeight = 0;
     resetClipboard();
+    localCursor = false;
     hideToolbar();
-    if (transport) {
-      transport.notifyBackend = !skipBackendDisconnect;
-    }
-    if (rfb) {
+    const previous = rfb;
+    rfb = null;
+    if (previous) {
       try {
-        rfb.disconnect();
+        previous.disconnect();
       } catch {
         // ignore disconnect errors during teardown
       }
-      rfb = null;
     }
     if (transport) {
       transport.close();
@@ -207,10 +199,18 @@
     desktopTitle = '';
   }
 
-  function applyResizePolicy() {
-    if (!rfb) return;
-    rfb.scaleViewport = selectedResolution !== 'native';
-    rfb.resizeSession = false;
+  // Observe the negotiated framebuffer, including resizes from a CLI or
+  // another viewer. CSS size changes alone never trigger a guest resize.
+  function observeFramebuffer(target: HTMLElement) {
+    const readSize = () => {
+      const canvas = target.querySelector('canvas');
+      if (!canvas?.width || !canvas.height) return;
+      frameWidth = canvas.width;
+      frameHeight = canvas.height;
+    };
+    canvasObserver = new MutationObserver(readSize);
+    canvasObserver.observe(target, { subtree: true, childList: true, attributeFilter: ['width', 'height'] });
+    readSize();
   }
 
   function releaseInput() {
@@ -229,25 +229,27 @@
   }
 
   async function connectDisplay() {
-    if (!screenEl) return;
+    if (!screenEl || destroyed) return;
     const seq = ++connectSeq;
-    cleanupRfb(true);
+    cleanupRfb();
     error = '';
     message = '';
     connecting = true;
 
     try {
-      // Fully tear down any previous backend bridge before starting a new one.
-      await api.desktopDisconnect().catch(() => {});
-      if (seq !== connectSeq) return;
-
       const s = await refreshStatus();
       if (seq !== connectSeq) return;
       if (!s) {
         connecting = false;
         return;
       }
-      if (!s.installed) {
+      if (s.running && !s.socket_ready) {
+        error = s.health_issue || 'Restart the desktop to reopen the private stream.';
+        connecting = false;
+        showDetails = true;
+        return;
+      }
+      if (!s.installed && !s.running) {
         error = 'Desktop environment is not installed. Click Install Desktop first.';
         connecting = false;
         showDetails = true;
@@ -260,38 +262,60 @@
         if (seq !== connectSeq) return;
       }
 
-      const chan = new TauriChannelTransport();
+      const { default: RFB } = await loadRfb();
+      if (seq !== connectSeq || !screenEl) return;
+      const bridge = api.desktopConnection(
+        data => chan.pushBytes(data),
+        reason => chan.fail(reason),
+      );
+      const chan = new RfbTransport(bridge.send, bridge.disconnect);
+      chan.smooth = smooth;
       transport = chan;
 
       const client = new RFB(screenEl, chan, { shared: true });
-      // Hyprland already draws its pointer in the frame. A fallback dot would lead it.
+      // Never show a second pointer ahead of a server-rendered cursor.
       client.showDotCursor = false;
-      client.scaleViewport = selectedResolution !== 'native';
+      client.qualityLevel = smooth ? 7 : 9;
+      // noVNC measures the sized wrapper and uses the same factor for input.
+      client.scaleViewport = true;
+      observeFramebuffer(screenEl);
       client.resizeSession = false;
       client.focusOnClick = true;
       client.background = '#0a0e12';
 
       client.addEventListener('connect', () => {
+        if (client !== rfb) return;
+        clearTimeout(connectTimer);
         connecting = false;
         connected = true;
         error = '';
         showDetails = false;
-        applyResizePolicy();
+        if (status?.health_issue) showDetails = true;
       });
 
       client.addEventListener('disconnect', (ev: Event) => {
         if (client !== rfb) return;
+        canvasObserver?.disconnect();
+        canvasObserver = undefined;
+        frameWidth = frameHeight = 0;
+        clearTimeout(connectTimer);
         resetClipboard();
+        hideToolbar();
+        localCursor = false;
         const detail = (ev as CustomEvent<{ clean?: boolean }>).detail;
         connected = false;
         connecting = false;
         inputCaptured = false;
+        desktopTitle = '';
+        if (isFullscreen) void setNativeFullscreen(false);
+        void refreshStatus();
         if (detail && detail.clean === false && !error) {
           error = 'Desktop connection closed unexpectedly.';
         }
       });
 
       client.addEventListener('desktopname', (ev: Event) => {
+        if (client !== rfb) return;
         const detail = (ev as CustomEvent<{ name?: string }>).detail;
         desktopTitle = detail?.name ?? '';
       });
@@ -309,8 +333,15 @@
       });
 
       rfb = client;
-      await api.desktopConnect((bytes) => chan.pushBytes(bytes));
+      connectTimer = setTimeout(() => {
+        if (seq !== connectSeq || connected) return;
+        error = 'Timed out waiting for the desktop stream. Check session health and reconnect.';
+        connectSeq++;
+        cleanupRfb();
+      }, 15000);
+      const useLocalCursor = await bridge.connect(preferLocalCursor);
       if (seq !== connectSeq) return;
+      localCursor = useLocalCursor;
       chan.open();
     } catch (e) {
       if (seq === connectSeq) {
@@ -322,8 +353,17 @@
 
   async function disconnectDisplay() {
     connectSeq++;
-    cleanupRfb(true);
-    await api.desktopDisconnect().catch(() => {});
+    cleanupRfb();
+    if (isFullscreen) await setNativeFullscreen(false);
+  }
+
+  function changeQuality(adaptive: boolean) {
+    smooth = adaptive;
+    if (!transport || !rfb) return;
+    transport.smooth = smooth;
+    // noVNC renegotiates the encoding list on a public qualityLevel change.
+    rfb.qualityLevel = smooth ? 7 : 9;
+    if (!smooth) transport.refreshFrame(frameWidth, frameHeight);
   }
 
   async function reconnectDisplay() {
@@ -344,31 +384,37 @@
         await disconnectDisplay();
       }
       await fn();
-      message = `${label} completed.`;
+      message = label;
       await refreshStatus();
     } catch (e) {
+      await refreshStatus();
       error = String(e);
+      showDetails = true;
     } finally {
       busy = false;
     }
   }
 
-  async function onResolutionChange() {
-    applyResizePolicy();
-    if (!selectedResolution || selectedResolution === 'auto' || selectedResolution === 'native') {
-      return;
-    }
-    await runDesktopAction(`Resolution set to ${selectedResolution}`, () =>
-      api.desktopSetResolution(selectedResolution),
-    );
+  async function setResolution(value: string) {
+    if (!value || busy) return;
+    await runDesktopAction('Desktop resolution set to ' + value, async () => {
+      await api.desktopSetResolution(value);
+    });
+  }
+
+  async function matchViewer() {
+    showDetails = showClipboard = false;
+    await tick();
+    const target = matchResolution(viewWidth, viewHeight, density);
+    if (target) await setResolution(target);
   }
 
   async function togglePrime() {
     const next = !usePrime;
-    usePrime = next;
-    await runDesktopAction(`NVIDIA PRIME ${next ? 'enabled' : 'disabled'}`, () =>
-      api.desktopSetPrime(next),
-    );
+    await runDesktopAction('App PRIME ' + (next ? 'enabled' : 'disabled'), async () => {
+      await api.desktopSetPrime(next);
+      usePrime = next;
+    });
   }
 
   function sendClipboard(text: string) {
@@ -473,19 +519,21 @@
 
   onMount(async () => {
     window.addEventListener('keydown', handleWindowKeydown, { capture: true });
-    isFullscreen = await api.desktopIsFullscreen().catch(() => false);
+    const fullscreen = await api.desktopIsFullscreen().catch(() => false);
+    if (destroyed) return;
+    isFullscreen = fullscreen;
     onFullscreenChange?.(isFullscreen);
 
-    const { desktop } = await api.getConfig();
+    const { desktop, mode } = await api.getConfig();
+    if (destroyed) return;
     wm = desktop.wm;
+    isolated = mode === 'isolated';
     usePrime = desktop.use_prime;
     renderNode = desktop.render_node;
     customPackages = desktop.custom_packages.join(' ');
     customCommand = JSON.stringify(desktop.custom_command);
     const s = await refreshStatus();
-    if (s && !s.installed) {
-      showDetails = true;
-    } else if (s?.installed && s?.running && s?.socket_ready) {
+    if (s?.running && s.socket_ready && s.healthy) {
       void connectDisplay();
     } else {
       showDetails = true;
@@ -493,6 +541,8 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
+    connectSeq++;
     clearTimeout(toolbarTimer);
     window.removeEventListener('keydown', handleWindowKeydown, { capture: true });
     if (isFullscreen) {
@@ -500,7 +550,6 @@
       onFullscreenChange?.(false);
     }
     cleanupRfb();
-    void api.desktopDisconnect().catch(() => {});
   });
 </script>
 
@@ -516,9 +565,9 @@
     <div bind:this={toolbarEl} class="desktop-toolbar" tabindex="-1">
       <div class="row" style="gap: 8px;">
         {#if connected}
-          <span class="badge pass">Connected</span>
+          <span class="badge {status?.health_issue ? 'warn' : 'pass'}">{status?.health_issue ? 'Check desktop' : 'Connected'}</span>
         {:else if status?.running}
-          <span class="badge warn">Running</span>
+          <span class="badge warn">{status.healthy ? 'Running' : 'Needs attention'}</span>
         {:else if status?.installed}
           <span class="badge">Stopped</span>
         {:else}
@@ -526,16 +575,31 @@
         {/if}
 
         <span class="session-name" title={desktopTitle || status?.backend || wm}>
-          {desktopTitle || status?.backend || wm}
+          {status?.active_wm ?? wm}
         </span>
       </div>
 
       <div class="row" style="gap: 8px;">
-        <select aria-label="Desktop resolution" bind:value={selectedResolution} onchange={onResolutionChange} disabled={busy}>
+        <select aria-label="Guest resolution" title="Set the guest desktop resolution" value={resolution}
+          onchange={e => { const value = e.currentTarget.value; e.currentTarget.value = resolution; void setResolution(value); }}
+          disabled={busy || connecting || !status}>
+          {#if !RESOLUTIONS.includes(resolution)}
+            <option value={resolution}>{resolution.replace('x', '×') || 'Resolution'}</option>
+          {/if}
           {#each RESOLUTIONS as res}
-            <option value={res}>{res === 'auto' ? 'Fit window' : res === 'native' ? '100% (1:1)' : res}</option>
+            <option value={res}>{res.replace('x', '×')}</option>
           {/each}
         </select>
+        {#if connected}
+          <select aria-label="Viewer zoom" title="Change the local view without resizing the desktop"
+            value={nativeSize ? 'native' : 'fit'} onchange={e => nativeSize = e.currentTarget.value === 'native'}>
+            <option value="fit">Fit · {layout?.percent ?? 100}%</option>
+            <option value="native">1:1 pixels</option>
+          </select>
+          <button class="match-view" onclick={matchViewer}
+            title={matching ? 'Set the guest to ' + matching + ' for one physical pixel per desktop pixel' : 'Viewer is outside the supported resolution range'}
+            disabled={busy || !matching || matching === resolution}>Match viewer</button>
+        {/if}
 
         {#if connected}
           <button
@@ -598,6 +662,28 @@
 
   {#if showDetails && !isFullscreen}
     <div class="card" style="padding: 12px 16px; margin: 0 0 8px;">
+      {#if needsRecreation}
+        <div class="row" style="margin: 0 0 10px;">
+          <p class="session-warning" style="margin: 0;">
+            Container configuration or display mounts changed. Recreate to apply (preserves archboat-home and creates a rollback snapshot).
+          </p>
+          <button
+            class="primary"
+            disabled={busy}
+            onclick={() => runDesktopAction('Container recreated', recreateContainer, true)}
+          >
+            Recreate container
+          </button>
+        </div>
+      {/if}
+      {#if status?.health_issue}
+        <p class="session-warning">{status.health_issue}</p>
+      {/if}
+      {#if status?.active_wm && status.active_wm !== wm}
+        <p class="session-warning">{status.active_wm} is running. Stop it before switching to {wm}.</p>
+      {:else if status?.installed && !status.manifest_current}
+        <p class="session-warning">The saved desktop package list is out of date. Start the selected desktop or reinstall it to update the list.</p>
+      {/if}
       {#if status?.gpu_renderer}<div class="renderer">Graphics · {status.gpu_renderer}</div>{/if}
       <div class="between" style="flex-wrap: wrap; gap: 12px;">
         <div class="row" style="gap: 8px;">
@@ -606,8 +692,17 @@
               <option value={name}>{name}</option>
             {/each}
           </select>
-          {#if wm === 'hyprland'}
-            <label><input type="checkbox" bind:checked={renderNode} /> Allow GPU render node in Isolated mode (required by Hyprland)</label>
+          <select aria-label="Stream quality" value={smooth ? 'smooth' : 'sharp'} onchange={e => changeQuality(e.currentTarget.value === 'smooth')}>
+            <option value="sharp">Sharp · lossless</option>
+            <option value="smooth">Smooth · adaptive</option>
+          </select>
+          {#if activeWm === 'hyprland'}
+            <label title="Use the host arrow instead of the delayed video cursor. Reconnect to change.">
+              <input type="checkbox" bind:checked={preferLocalCursor} disabled={connecting || connected} /> Local pointer
+            </label>
+          {/if}
+          {#if wm === 'hyprland' && isolated}
+            <label><input type="checkbox" bind:checked={renderNode} disabled={busy || status?.running}/> Allow GPU render node for Hyprland</label>
           {/if}
           {#if wm === 'custom'}
             <input aria-label="WM packages" placeholder="Packages" bind:value={customPackages} />
@@ -617,38 +712,43 @@
             <button
               class="primary"
               disabled={busy}
-              onclick={() => runDesktopAction('Install Desktop', installSelected)}
+              onclick={() => runDesktopAction('Desktop installed', installSelected)}
             >
               Install {wm}
             </button>
           {/if}
-          {#if status?.installed}
+          {#if status?.installed || status?.running}
             <button
               class="primary"
               disabled={busy || status.running}
-              onclick={() => runDesktopAction('Start Desktop', () => api.desktopStart())}
+              onclick={() => runDesktopAction('Desktop started', () => api.desktopStart())}
             >
               Start
             </button>
             <button
               disabled={busy || !status.running}
-              onclick={() => runDesktopAction('Stop Desktop', () => api.desktopStop(), true)}
+              onclick={() => runDesktopAction('Desktop stopped', () => api.desktopStop(), true)}
             >
               Stop
             </button>
             <button
               disabled={busy || !status.running}
-              onclick={() => runDesktopAction('Restart Desktop', () => api.desktopRestart(), true)}
+              onclick={() => runDesktopAction('Desktop restarted', () => api.desktopRestart(), true)}
             >
               Restart
             </button>
-            <button onclick={togglePrime} disabled={busy}>
-              PRIME: {usePrime ? 'On' : 'Off'}
-            </button>
+            {#if status.healthy}
+              <button onclick={() => runDesktopAction('Terminal launched', api.desktopTerminal)} disabled={busy}>Open terminal</button>
+            {/if}
+            {#if !isolated || usePrime}
+              <button onclick={togglePrime} disabled={busy} aria-pressed={usePrime} title="Use NVIDIA for new terminals and archboat desktop exec commands">
+                App PRIME {usePrime ? 'on' : 'off'}
+              </button>
+            {/if}
             <button
               class="danger"
               disabled={busy}
-              onclick={() => runDesktopAction('Uninstall Desktop', () => api.desktopUninstall(), true)}
+              onclick={() => runDesktopAction('Desktop disabled', () => api.desktopUninstall(), true)}
             >
               Uninstall
             </button>
@@ -674,18 +774,22 @@
     {#if !connected && !connecting}
       <div class="desktop-placeholder">
         <p class="muted" style="margin: 0 0 12px;">
-          {status?.installed
-            ? 'Connect to start the desktop session.'
+          {canConnect
+            ? (status?.running ? 'Your desktop is running.' : 'Connect to start the desktop session.')
             : 'Choose a window manager in Controls to install your desktop.'}
         </p>
-        {#if status?.installed}
+        {#if canConnect}
           <button class="primary" onclick={connectDisplay} disabled={busy}>
             Connect
           </button>
         {/if}
       </div>
     {/if}
-    <div bind:this={screenEl} class="desktop-screen" class:hidden={!connected && !connecting}></div>
+    <div class="screen-scroll" class:hidden={!connected && !connecting} bind:clientWidth={viewWidth} bind:clientHeight={viewHeight}>
+      <div bind:this={screenEl} class="desktop-screen" class:local-cursor={localCursor}
+        style:width={layout ? layout.width + 'px' : '100%'}
+        style:height={layout ? layout.height + 'px' : '100%'}></div>
+    </div>
   </div>
 </div>
 
@@ -793,13 +897,30 @@
     border-radius: 0;
   }
 
-  .desktop-screen {
+  .screen-scroll {
     width: 100%;
     height: 100%;
-    overflow: hidden;
+    min-width: 0;
+    overflow: auto;
+    display: flex;
   }
 
-  .desktop-screen.hidden {
+  .desktop-screen {
+    flex: none;
+    margin: auto;
+  }
+
+  .session-warning { color: var(--warn); margin: 0 0 10px; }
+  .session-name { text-transform: capitalize; }
+  .match-view { white-space: nowrap; }
+
+  /* Hyprland can advertise a nonempty, fully transparent cursor image.
+     Override it only while the guest confirms its video cursor is hidden. */
+  .desktop-screen.local-cursor :global(canvas) {
+    cursor: default !important;
+  }
+
+  .screen-scroll.hidden {
     display: none;
   }
 

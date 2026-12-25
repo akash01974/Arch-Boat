@@ -28,15 +28,17 @@
 
   onMount(async () => {
     try {
-      const [status, doctor, initialTab] = await Promise.all([
+      const [status, initialTab] = await Promise.all([
         api.getStatus(),
-        api.getDoctorReport(),
         api.desktopInitialTab().catch(() => 'dashboard' as const),
       ]);
-      if (!status.container_exists || doctor.has_failures) {
+      if (!status.container_exists) {
         tab = 'setup';
       } else if (initialTab === 'desktop') {
+        // An unavailable host audio socket need not block the private viewer.
         tab = 'desktop';
+      } else if ((await api.getDoctorReport()).has_failures && tab === 'dashboard') {
+        tab = 'setup';
       }
     } catch {
       tab = 'setup';
@@ -44,7 +46,7 @@
   });
 </script>
 
-<div class="layout" class:fullscreen-host={desktopFullscreen && tab === 'desktop'}>
+<div class="layout" class:viewer={tab === 'desktop' && !desktopFullscreen} class:fullscreen-host={desktopFullscreen && tab === 'desktop'}>
   {#if !(desktopFullscreen && tab === 'desktop')}
     <a class="skip" href="#content">Skip to content</a>
     <nav class="sidebar" aria-label="Primary">

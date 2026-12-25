@@ -246,11 +246,13 @@ fn validate_container_target(target: &Path) -> Result<()> {
         "/proc",
         "/sys",
         "/dev",
-        "/tmp/runtime",
-        "/tmp/xauth",
+        "/tmp",
         "/home/dev",
     ];
-    if FORBIDDEN_TARGETS.iter().any(|p| target == Path::new(p)) {
+    let private_runtime = ["/tmp/runtime", "/tmp/xauth", "/tmp/.X11-unix", "/tmp/.ICE-unix"];
+    if FORBIDDEN_TARGETS.iter().any(|p| target == Path::new(p))
+        || private_runtime.iter().any(|p| target.starts_with(p))
+    {
         return Err(invalid_folder(
             target,
             "cannot overwrite critical container system or runtime directory",
@@ -537,5 +539,12 @@ mod tests {
                 "expected sensitive warning for {sensitive:?}"
             );
         }
+    }
+    #[test]
+    fn shared_folders_cannot_cover_private_desktop_runtime_paths() {
+        for path in ["/tmp", "/tmp/runtime/desktop", "/tmp/.X11-unix", "/tmp/.ICE-unix", "/tmp/.X11-unix/X99"] {
+            assert!(validate_container_target(Path::new(path)).is_err(), "{path}");
+        }
+        assert!(validate_container_target(Path::new("/tmp/data")).is_ok());
     }
 }

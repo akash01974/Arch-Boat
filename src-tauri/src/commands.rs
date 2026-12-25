@@ -507,6 +507,9 @@ pub async fn get_config() -> Result<Config, String> {
 pub async fn save_config(cfg: Config) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (paths, old) = load_paths_and_cfg()?;
+        if cfg.desktop != old.desktop {
+            desktop_session::check_desktop_switch(&old, &cfg).map_err(|e| e.to_string())?;
+        }
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| "HOME is not set".to_string())?;
@@ -699,14 +702,27 @@ pub async fn desktop_set_prime(use_prime: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn desktop_terminal() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (_, cfg) = load_paths_and_cfg()?;
+        match desktop_session::exec_desktop_app(&cfg, None, None, true) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(format!("Terminal launch exited with status {code}")),
+            Err(err) => Err(err.to_string()),
+        }
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn desktop_connect(
     bridge: tauri::State<'_, DesktopBridgeState>,
-    channel: tauri::ipc::Channel<Vec<u8>>,
-) -> Result<(), String> {
+    channel: tauri::ipc::Channel<tauri::ipc::Response>,
+    local_cursor: bool,
+) -> Result<bool, String> {
     let bridge_state = bridge.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (paths, cfg) = load_paths_and_cfg()?;
-        desktop_bridge::connect(&bridge_state, &paths, &cfg, channel)
+        desktop_bridge::connect(&bridge_state, &paths, &cfg, channel, local_cursor)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -715,22 +731,35 @@ pub async fn desktop_connect(
 #[tauri::command]
 pub async fn desktop_send(
     bridge: tauri::State<'_, DesktopBridgeState>,
-    bytes: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    desktop_bridge::send_bytes(&bridge, bytes)
+    let id = request.headers().get("x-archboat-channel")
+        .and_then(|value| value.to_str().ok()?.parse::<u32>().ok())
+        .ok_or("Missing desktop channel")?;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected binary desktop input".into());
+    };
+    let state = bridge.inner().clone();
+    let bytes = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || desktop_bridge::send_bytes(&state, id, &bytes))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn desktop_acknowledge(bridge: tauri::State<'_, DesktopBridgeState>, id: u32, bytes: usize) {
+    desktop_bridge::acknowledge(&bridge, id, bytes);
 }
 
 #[tauri::command]
 pub async fn desktop_disconnect(
     bridge: tauri::State<'_, DesktopBridgeState>,
+    id: u32,
 ) -> Result<(), String> {
     let bridge_state = bridge.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        desktop_bridge::disconnect(&bridge_state);
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || desktop_bridge::disconnect_channel(&bridge_state, id))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -794,20 +823,20 @@ pub(crate) fn compute_clamped_window_size(
 ) -> (u32, u32) {
     let max_w = ((work_w as f64) * 0.94)
         .round()
-        .max(work_w.min(820) as f64)
+        .max((820.0 * scale).min(work_w as f64))
         .min(work_w as f64) as u32;
     let max_h = ((work_h as f64) * 0.94)
         .round()
-        .max(work_h.min(560) as f64)
+        .max((560.0 * scale).min(work_h as f64))
         .min(work_h as f64) as u32;
 
     let target_w = if prefer_desktop_size {
-        ((1280.0 * scale).round() as u32).min(max_w)
+        max_w
     } else {
         current_w.min(max_w)
     };
     let target_h = if prefer_desktop_size {
-        ((800.0 * scale).round() as u32).min(max_h)
+        max_h
     } else {
         current_h.min(max_h)
     };
@@ -833,12 +862,12 @@ pub fn desktop_set_fullscreen(
     } else {
         window.set_fullscreen(false).map_err(|e| e.to_string())?;
         let _ = window.set_decorations(true);
-        if let Ok(mut guard) = geom.pre_fullscreen_size.lock() {
-            if let Some(prev) = guard.take() {
-                let _ = window.set_size(tauri::Size::Physical(prev));
-            }
+        let previous = geom.pre_fullscreen_size.lock().ok().and_then(|mut s| s.take());
+        if let Some(prev) = previous {
+            window.set_size(tauri::Size::Physical(prev)).map_err(|e| e.to_string())?;
+        } else {
+            clamp_window_to_work_area(&window, false);
         }
-        clamp_window_to_work_area(&window, false);
     }
     window.is_fullscreen().map_err(|e| e.to_string())
 }
@@ -879,7 +908,7 @@ mod tests {
     #[test]
     fn standard_display_desktop_size_fits() {
         let (w, h) = compute_clamped_window_size(1920, 1080, 1.0, 1060, 720, true);
-        assert_eq!((w, h), (1280, 800));
+        assert_eq!((w, h), (1805, 1015));
     }
 
     #[test]

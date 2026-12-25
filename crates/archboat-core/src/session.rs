@@ -52,6 +52,12 @@ pub struct HostSession {
     pub dri_devices: Vec<DriDevice>,
 }
 
+impl HostSession {
+    pub fn x11_mount(&self) -> Option<&Path> {
+        self.x11_socket.as_deref().filter(|_| self.x11_socket_exists)
+    }
+}
+
 /// Parse an X11 `DISPLAY` string (such as `":1"` or `":0.0"`) into `/tmp/.X11-unix` socket filename (`"X1"`).
 pub fn parse_x11_socket_name(display: &str) -> Option<String> {
     let trimmed = display.trim();
