@@ -96,6 +96,7 @@ fn test_lifecycle_persistence_reconcile_and_rollback() {
             session_override: Some(session.clone()),
             gpu_mode_override: Some(GpuMode::IntelOnly),
             extra_env: vec![],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -172,6 +173,7 @@ fn test_lifecycle_persistence_reconcile_and_rollback() {
             session_override: Some(session.clone()),
             gpu_mode_override: Some(GpuMode::IntelOnly),
             extra_env: vec![],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -333,6 +335,7 @@ fn test_rebuild_image_flattens_snapshots_on_test_resources() {
             session_override: Some(session.clone()),
             gpu_mode_override: Some(GpuMode::IntelOnly),
             extra_env: vec![],
+            ..Default::default()
         },
     )
     .unwrap();

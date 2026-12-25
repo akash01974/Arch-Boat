@@ -79,6 +79,7 @@ impl std::fmt::Display for StaleMountReason {
 #[derive(Debug, Clone, Default)]
 pub struct CreateOptions {
     pub rebuild_image: bool,
+    pub skip_package_restore: bool,
     pub is_test: bool,
     pub minimal_test_image: bool,
     pub session_override: Option<HostSession>,
@@ -775,10 +776,20 @@ pub fn create_with_progress(
     let runtime_role = if opts.is_test { "test" } else { "runtime" };
     let vol_role = if opts.is_test { "test" } else { "home" };
 
+    let report_phase = |percent: u8, phase: &str, msg: String| {
+        if let Some(cb) = progress {
+            cb(format!("__PHASE__|{percent}|{phase}|{msg}"));
+        }
+    };
+
     if opts.rebuild_image || inspect_image(&cfg.image_name)?.is_none() {
+        report_phase(30, "build", format!("Building base image '{}'...", cfg.image_name));
         build_base_image(cfg, base_role, opts.is_test && opts.minimal_test_image, progress)?;
+    } else {
+        report_phase(45, "image", format!("Using cached base image '{}'...", cfg.image_name));
     }
 
+    report_phase(55, "container", format!("Creating and starting container '{}'...", cfg.container_name));
     prepare_read_only_identity(paths, cfg)?;
     prepare_network(paths,cfg)?;
     ensure_managed_volume(cfg, vol_role)?;
@@ -841,10 +852,11 @@ pub fn create_with_progress(
         probe_host_security_support(),
     )?;
     DockerCli::run_capture(&run_args)?;
+    report_phase(68, "runtime", "Initializing container runtime...".into());
     initialize_runtime(cfg,opts.minimal_test_image)?;
 
     save_runtime_mount_state(paths, &cfg.container_name, &capture_runtime_mount_state(&session))?;
-    if !opts.minimal_test_image {
+    if !opts.minimal_test_image && !opts.skip_package_restore {
         if cfg.mode == crate::security::OperatingMode::Hardened {
             let _ = append_log(
                 &paths.logs_dir,
@@ -854,6 +866,14 @@ pub fn create_with_progress(
         } else {
             let manifest = crate::config::PackagesManifest::load_or_default(&paths.packages_file)?;
             if !manifest.pacman.is_empty() {
+                report_phase(
+                    75,
+                    "packages",
+                    format!(
+                        "Restoring {} saved pacman package(s) (requires internet)...",
+                        manifest.pacman.len()
+                    ),
+                );
                 let report = crate::packages::restore_pacman(paths, cfg)?;
                 if !report.pending_aur.is_empty() {
                     let _ = append_log(
@@ -867,6 +887,11 @@ pub fn create_with_progress(
                 }
             }
             if cfg.desktop.enabled {
+                report_phase(
+                    85,
+                    "desktop",
+                    format!("Restoring {} desktop packages...", cfg.desktop.wm),
+                );
                 crate::desktop_session::restore_desktop_packages(paths, cfg)?;
             }
         }

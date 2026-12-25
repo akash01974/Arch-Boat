@@ -4,15 +4,17 @@
   import { api, type DoctorReport, type HostResources, type LifecycleStatus, type OperatingMode, type SetupProgress } from '../lib/api';
 
   interface Props {
+    onCreated?: () => void;
     onDone: () => void;
   }
-  let { onDone }: Props = $props();
+  let { onCreated, onDone }: Props = $props();
 
   let report = $state<DoctorReport | null>(null);
   let status = $state<LifecycleStatus | null>(null);
   let host = $state<HostResources>({ total_ram_gb: 16, cpu_cores: 8 });
   let loading = $state(false);
   let creating = $state(false);
+  let createdMessage = $state('');
   let error = $state('');
   let output = $state('');
   let progress = $state<SetupProgress | null>(null);
@@ -21,6 +23,7 @@
   let memoryGb = $state<number>(10);
   let cpus = $state<number | null>(null);
   let mode = $state<OperatingMode>('normal');
+  let restorePackages = $state(false);
 
   function parseGb(raw: string): number {
     const m = raw.trim().match(/^(\d+(?:\.\d+)?)\s*([gG][bB]?)?$/);
@@ -58,17 +61,20 @@
 
   async function createContainer() {
     creating = true;
+    createdMessage = '';
     error = '';
     output = '';
     progress = { phase: 'starting', message: 'Starting setup...', percent: 2 };
     const clampedGb = Math.min(Math.max(Number(memoryGb) || 10, 1), Math.max(host.total_ram_gb, 64));
     const memLimit = `${Math.round(clampedGb * 2) / 2}g`;
     try {
-      output = await api.setupCreate(memLimit, cpus, mode, (p) => {
+      output = await api.setupCreate(memLimit, cpus, mode, restorePackages, (p) => {
         progress = p;
       });
+      progress = { phase: 'done', message: output || 'Container is ready.', percent: 100 };
+      createdMessage = output || 'Container created and running.';
       await refresh();
-      onDone();
+      onCreated?.();
     } catch (e) {
       error = String(e);
       progress = null;
@@ -179,6 +185,21 @@
           </select>
         </span>
       </label>
+
+      <label class="row-item" for="setup-restore">
+        <span class="row-text">
+          <strong>Restore saved packages &amp; desktop</strong>
+          <span class="muted">Runs <code>pacman -Syu</code> during setup (slower, requires fast Arch mirrors). Leave off for instant creation.</span>
+        </span>
+        <span class="row-control">
+          <input
+            id="setup-restore"
+            type="checkbox"
+            bind:checked={restorePackages}
+            disabled={creating || (status?.container_exists ?? false)}
+          />
+        </span>
+      </label>
     </div>
 
     {#if mode === 'isolated'}
@@ -225,7 +246,15 @@
       </div>
     {/if}
 
-    {#if output}
+    {#if createdMessage}
+      <div class="card confirm-banner between" role="status">
+        <div>
+          <strong>{createdMessage}</strong>
+          <div class="muted">Your container is running and ready to use.</div>
+        </div>
+        <button class="primary" onclick={onDone}>Open Dashboard &rarr;</button>
+      </div>
+    {:else if output}
       <pre class="code-box output-box">{output}</pre>
     {/if}
   </div>
@@ -487,6 +516,12 @@
 
   .output-box {
     margin-top: 16px;
+  }
+
+  .confirm-banner {
+    margin: 16px 0 0;
+    border-color: rgba(46, 160, 67, 0.55);
+    background: rgba(46, 160, 67, 0.12);
   }
 
   .empty-state {

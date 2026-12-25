@@ -99,6 +99,7 @@ pub async fn setup_create(
     memory_limit: String,
     cpus: Option<f64>,
     mode: OperatingMode,
+    restore_packages: Option<bool>,
     on_progress: Channel<SetupProgress>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -143,13 +144,30 @@ pub async fn setup_create(
 
         let _ = on_progress.send(SetupProgress {
             phase: "create".into(),
-            message: "Building image and creating container (first run can take a few minutes)...".into(),
-            percent: 45,
+            message: "Preparing container image...".into(),
+            percent: 30,
         });
-        let report_build = |message| {
-            let _ = on_progress.send(SetupProgress { phase: "build".into(), message, percent: 45 });
+        let report_build = |raw: String| {
+            if let Some(rest) = raw.strip_prefix("__PHASE__|") {
+                let mut parts = rest.splitn(3, '|');
+                if let (Some(pct), Some(phase), Some(msg)) = (parts.next(), parts.next(), parts.next()) {
+                    if let Ok(percent) = pct.parse::<u8>() {
+                        let _ = on_progress.send(SetupProgress {
+                            phase: phase.into(),
+                            message: msg.into(),
+                            percent,
+                        });
+                        return;
+                    }
+                }
+            }
+            let _ = on_progress.send(SetupProgress { phase: "build".into(), message: raw, percent: 40 });
         };
-        lifecycle::create_with_progress(&paths, &cfg, &CreateOptions::default(), Some(&report_build))
+        let create_opts = CreateOptions {
+            skip_package_restore: !restore_packages.unwrap_or(false),
+            ..Default::default()
+        };
+        lifecycle::create_with_progress(&paths, &cfg, &create_opts, Some(&report_build))
             .map_err(|e| e.to_string())?;
 
         let _ = on_progress.send(SetupProgress {

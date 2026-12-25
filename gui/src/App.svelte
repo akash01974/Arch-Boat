@@ -95,7 +95,10 @@
     class:desktop-fullscreen={tab === 'desktop' && desktopFullscreen}
   >
     {#if tab === 'setup'}
-      <SetupWizard onDone={() => { void refreshSidebarStatus(); tab = 'dashboard'; }} />
+      <SetupWizard
+        onCreated={() => { void refreshSidebarStatus(); }}
+        onDone={() => { void refreshSidebarStatus(); tab = 'dashboard'; }}
+      />
     {:else if tab === 'dashboard'}
       <Dashboard openDesktop={() => (tab = 'desktop')} openSetup={() => (tab = 'setup')} />
     {:else if tab === 'desktop'}

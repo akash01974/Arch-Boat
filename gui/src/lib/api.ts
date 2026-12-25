@@ -254,11 +254,12 @@ export const api = {
     memoryLimit: string,
     cpus: number | null,
     mode: OperatingMode,
+    restorePackages: boolean,
     onProgress: (p: SetupProgress) => void,
   ) => {
     const channel = new Channel<SetupProgress>();
     channel.onmessage = onProgress;
-    return invoke<string>('setup_create', { memoryLimit, cpus, mode, onProgress: channel });
+    return invoke<string>('setup_create', { memoryLimit, cpus, mode, restorePackages, onProgress: channel });
   },
   applyConfigAndRecreate: (cfg: Config, confirmSensitive: boolean, confirmName: string) =>
     invoke<string>('apply_config_and_recreate', { cfg, confirmSensitive, confirmName }),
