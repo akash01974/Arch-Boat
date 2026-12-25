@@ -477,6 +477,7 @@ pub fn select_snapshots_to_prune(
 /// Abstract operations for testing zero-loss rename+rollback reconciliation deterministically.
 pub trait ReconcileBackend {
     fn stop_container(&mut self, name: &str) -> Result<()>;
+    fn start_container(&mut self, name: &str) -> Result<()>;
     fn commit_snapshot(
         &mut self,
         container: &str,
@@ -491,7 +492,8 @@ pub trait ReconcileBackend {
     fn remove_old_container(&mut self, prev_name: &str) -> Result<()>;
 }
 
-/// Execute zero-loss reconciliation, restoring old container name & keeping snapshot if new start fails.
+/// Execute zero-loss reconciliation, restoring old container name (and running state) & keeping
+/// snapshot if new container creation fails.
 pub fn reconcile_with_rollback<B: ReconcileBackend>(
     backend: &mut B,
     name: &str,
@@ -499,14 +501,30 @@ pub fn reconcile_with_rollback<B: ReconcileBackend>(
     snap_tag: &str,
     role: &str,
     next_commit_count: usize,
+    was_running: bool,
 ) -> Result<()> {
     backend.stop_container(name)?;
     backend.commit_snapshot(name, snap_tag, name, role, next_commit_count)?;
     backend.rename_container(name, prev_name)?;
 
     if let Err(err) = backend.create_and_start_from_snapshot(snap_tag, name) {
-        let _ = backend.remove_partial_container(name);
-        backend.rename_container(prev_name, name)?;
+        let mut rollback_errs = Vec::new();
+        if let Err(e) = backend.remove_partial_container(name) {
+            rollback_errs.push(format!("remove partial '{name}': {e}"));
+        }
+        if let Err(e) = backend.rename_container(prev_name, name) {
+            rollback_errs.push(format!("restore '{prev_name}' -> '{name}': {e}"));
+        } else if was_running {
+            if let Err(e) = backend.start_container(name) {
+                rollback_errs.push(format!("restart '{name}': {e}"));
+            }
+        }
+        if !rollback_errs.is_empty() {
+            return Err(ArchBoatError::Environment(format!(
+                "{err} (WARNING: rollback incomplete: {})",
+                rollback_errs.join("; ")
+            )));
+        }
         return Err(err);
     }
 
@@ -542,6 +560,11 @@ impl<'a> ReconcileBackend for DockerReconcileBackend<'a> {
                 DockerCli::run_capture(&["stop".to_string(), name.to_string()])?;
             }
         }
+        Ok(())
+    }
+
+    fn start_container(&mut self, name: &str) -> Result<()> {
+        DockerCli::run_capture(&["start".to_string(), name.to_string()])?;
         Ok(())
     }
 
@@ -633,12 +656,11 @@ impl<'a> ReconcileBackend for DockerReconcileBackend<'a> {
         DockerCli::run_capture(&args)?;
 
         initialize_runtime(self.cfg, self.require_test_role)?;
-        let created = inspect_container(&self.cfg.container_name)?
-            .ok_or_else(|| ArchBoatError::Environment("recreated container disappeared".to_string()))?;
-        if !created.running {
+        let created = inspect_container(&self.cfg.container_name)?;
+        if let Err(reason) = verify_recreated_container_health(created.as_ref(), self.cfg) {
             return Err(ArchBoatError::Environment(format!(
-                "recreated container '{}' failed to stay running (status: {})",
-                self.cfg.container_name, created.status
+                "recreated container '{}' failed health check: {reason}",
+                self.cfg.container_name
             )));
         }
         Ok(())
@@ -853,7 +875,14 @@ pub fn create_with_progress(
     )?;
     DockerCli::run_capture(&run_args)?;
     report_phase(68, "runtime", "Initializing container runtime...".into());
-    initialize_runtime(cfg,opts.minimal_test_image)?;
+    if let Err(err) = initialize_runtime(cfg, opts.minimal_test_image) {
+        let _ = remove_managed_container(
+            &cfg.container_name,
+            Some(&cfg.container_name),
+            opts.is_test,
+        );
+        return Err(err);
+    }
 
     save_runtime_mount_state(paths, &cfg.container_name, &capture_runtime_mount_state(&session))?;
     if !opts.minimal_test_image && !opts.skip_package_restore {
@@ -1067,17 +1096,35 @@ pub fn start(paths: &Paths, cfg: &Config, opts: &StartOptions) -> Result<HostSes
             &snap_tag,
             snap_role,
             next_commits,
+            info.running,
         )?;
 
-        let snaps = list_managed_snapshots(&cfg.container_name, snap_role)?;
-        for obsolete_id in select_snapshots_to_prune(
-            &snaps,
+        save_runtime_mount_state(
+            paths,
             &cfg.container_name,
-            snap_role,
-            cfg.max_snapshots,
-        ) {
-            remove_managed_image(&obsolete_id, Some(&cfg.container_name), opts.is_test)?;
+            &capture_runtime_mount_state(&session),
+        )?;
+        initialize_runtime(cfg, opts.is_test)?;
+
+        if let Ok(snaps) = list_managed_snapshots(&cfg.container_name, snap_role) {
+            for obsolete_id in select_snapshots_to_prune(
+                &snaps,
+                &cfg.container_name,
+                snap_role,
+                cfg.max_snapshots,
+            ) {
+                if let Err(err) =
+                    remove_managed_image(&obsolete_id, Some(&cfg.container_name), opts.is_test)
+                {
+                    let _ = append_log(
+                        &paths.logs_dir,
+                        "WARN",
+                        &format!("Failed to prune obsolete snapshot '{obsolete_id}': {err}"),
+                    );
+                }
+            }
         }
+        return Ok(session);
     } else if !info.running {
         DockerCli::run_capture(&["start".to_string(), cfg.container_name.clone()])?;
     }
@@ -1307,25 +1354,37 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
                 },
             );
             if let Err(err) = create_res {
-                rollback_after_failed_create(
+                let rb_errs = rollback_after_failed_create(
                     &cfg.container_name,
                     &prev_name,
                     info.running,
                     opts.is_test,
                 );
+                if !rb_errs.is_empty() {
+                    let msg = format!("{err} (WARNING: rollback incomplete: {})", rb_errs.join("; "));
+                    let _ = append_log(&paths.logs_dir, "ERROR", &msg);
+                    return Err(ArchBoatError::Environment(msg));
+                }
                 return Err(err);
             }
             let post_info = inspect_container(&cfg.container_name)?;
             if let Err(reason) = verify_recreated_container_health(post_info.as_ref(), cfg) {
-                rollback_after_failed_create(
+                let rb_errs = rollback_after_failed_create(
                     &cfg.container_name,
                     &prev_name,
                     info.running,
                     opts.is_test,
                 );
-                return Err(ArchBoatError::Environment(format!(
-                    "Post-rebuild health check failed ({reason}); rolled back to previous container"
-                )));
+                let msg = if rb_errs.is_empty() {
+                    format!("Post-rebuild health check failed ({reason}); rolled back to previous container")
+                } else {
+                    format!(
+                        "Post-rebuild health check failed ({reason}); WARNING: rollback incomplete: {}",
+                        rb_errs.join("; ")
+                    )
+                };
+                let _ = append_log(&paths.logs_dir, "ERROR", &msg);
+                return Err(ArchBoatError::Environment(msg));
             }
             remove_managed_container(&prev_name, Some(&cfg.container_name), opts.is_test)?;
         } else {
@@ -1509,6 +1568,13 @@ pub fn sandbox_snapshot_list(cfg: &Config, is_test: bool) -> Result<Vec<SandboxS
     Ok(out)
 }
 
+fn build_snapshot_restore_options(opts: &CreateOptions) -> CreateOptions {
+    let mut restore_opts = opts.clone();
+    restore_opts.rebuild_image = false;
+    restore_opts.skip_package_restore = true;
+    restore_opts
+}
+
 /// Restore the container from a named sandbox snapshot while preserving `/home/dev` and rolling
 /// back safely if recreation fails.
 pub fn sandbox_snapshot_restore(
@@ -1526,9 +1592,7 @@ pub fn sandbox_snapshot_restore(
 
     let mut restore_cfg = cfg.clone();
     restore_cfg.image_name = snap.tag.clone();
-    let mut restore_opts = opts.clone();
-    restore_opts.rebuild_image = false;
-    restore_opts.minimal_test_image = true; // skip auto-restore of packages over snapshot rootfs
+    let restore_opts = build_snapshot_restore_options(opts);
 
     recreate_with_rollback(paths, &restore_cfg, &restore_opts)?;
     let _ = append_log(
@@ -1567,16 +1631,25 @@ fn rollback_after_failed_create(
     prev_name: &str,
     was_running: bool,
     is_test: bool,
-) {
-    let _ = remove_managed_container(container_name, Some(container_name), is_test);
-    let _ = DockerCli::run_capture(&[
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Err(err) = remove_managed_container(container_name, Some(container_name), is_test) {
+        errors.push(format!("remove partial '{container_name}': {err}"));
+    }
+    if let Err(err) = DockerCli::run_capture(&[
         "rename".to_string(),
         prev_name.to_string(),
         container_name.to_string(),
-    ]);
-    if was_running {
-        let _ = DockerCli::run_capture(&["start".to_string(), container_name.to_string()]);
+    ]) {
+        errors.push(format!("restore '{prev_name}' -> '{container_name}': {err}"));
+    } else if was_running {
+        if let Err(err) =
+            DockerCli::run_capture(&["start".to_string(), container_name.to_string()])
+        {
+            errors.push(format!("restart '{container_name}': {err}"));
+        }
     }
+    errors
 }
 
 fn recreate_with_rollback(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> Result<()> {
@@ -1602,25 +1675,37 @@ fn recreate_with_rollback(paths: &Paths, cfg: &Config, opts: &CreateOptions) -> 
             prev_name.clone(),
         ])?;
         if let Err(err) = create(paths, cfg, opts) {
-            rollback_after_failed_create(
+            let rb_errs = rollback_after_failed_create(
                 &cfg.container_name,
                 &prev_name,
                 info.running,
                 opts.is_test,
             );
+            if !rb_errs.is_empty() {
+                let msg = format!("{err} (WARNING: rollback incomplete: {})", rb_errs.join("; "));
+                let _ = append_log(&paths.logs_dir, "ERROR", &msg);
+                return Err(ArchBoatError::Environment(msg));
+            }
             return Err(err);
         }
         let post_info = inspect_container(&cfg.container_name)?;
         if let Err(reason) = verify_recreated_container_health(post_info.as_ref(), cfg) {
-            rollback_after_failed_create(
+            let rb_errs = rollback_after_failed_create(
                 &cfg.container_name,
                 &prev_name,
                 info.running,
                 opts.is_test,
             );
-            return Err(ArchBoatError::Environment(format!(
-                "Post-recreate health check failed ({reason}); rolled back to previous container"
-            )));
+            let msg = if rb_errs.is_empty() {
+                format!("Post-recreate health check failed ({reason}); rolled back to previous container")
+            } else {
+                format!(
+                    "Post-recreate health check failed ({reason}); WARNING: rollback incomplete: {}",
+                    rb_errs.join("; ")
+                )
+            };
+            let _ = append_log(&paths.logs_dir, "ERROR", &msg);
+            return Err(ArchBoatError::Environment(msg));
         }
         remove_managed_container(&prev_name, Some(&cfg.container_name), opts.is_test)?;
     } else {
@@ -1682,10 +1767,17 @@ fn _unused_btreemap(_m: BTreeMap<String, String>) {}
 
 fn prepare_network(paths: &Paths, cfg: &Config) -> Result<()> {
     use crate::security::NetworkMode;
-    if !cfg.mode.is_sandbox() { return Ok(()); }
+    if !cfg.mode.is_sandbox() {
+        crate::sandbox_proxy::stop_if_running();
+        return Ok(());
+    }
     match cfg.sandbox.network {
-        NetworkMode::Disabled => Ok(()),
+        NetworkMode::Disabled => {
+            crate::sandbox_proxy::stop_if_running();
+            Ok(())
+        }
         NetworkMode::Bridge => {
+            crate::sandbox_proxy::stop_if_running();
             let name = "archboat-sandbox";
             let inspect = || DockerCli::run_capture(&["network".into(),"inspect".into(),name.into()]);
             if inspect().is_err() {
@@ -2003,6 +2095,10 @@ mod tests {
             self.events.push(format!("stop:{name}"));
             Ok(())
         }
+        fn start_container(&mut self, name: &str) -> Result<()> {
+            self.events.push(format!("start:{name}"));
+            Ok(())
+        }
         fn commit_snapshot(
             &mut self,
             c: &str,
@@ -2058,11 +2154,34 @@ mod tests {
             "archboat-it-snap:1",
             "test-snapshot",
             1,
+            true,
         );
         assert!(res.is_err());
         assert_eq!(backend.current_container.as_deref(), Some("archboat-it"));
         assert_eq!(backend.snapshots, vec!["archboat-it-snap:1".to_string()]);
         assert!(!backend.events.iter().any(|e| e.starts_with("rm_old:")));
+        assert!(
+            backend.events.contains(&"start:archboat-it".to_string()),
+            "rollback must restart previously running container"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_restore_options_preserve_runtime_initialization() {
+        let base = CreateOptions {
+            rebuild_image: true,
+            is_test: false,
+            minimal_test_image: false,
+            skip_package_restore: false,
+            ..Default::default()
+        };
+        let restore = build_snapshot_restore_options(&base);
+        assert!(!restore.rebuild_image);
+        assert!(restore.skip_package_restore);
+        assert!(
+            !restore.minimal_test_image,
+            "snapshot restore must not set minimal_test_image (which skips initialize_runtime)"
+        );
     }
 
     #[test]

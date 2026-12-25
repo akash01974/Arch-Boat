@@ -18,7 +18,10 @@ if ! has_output HEADLESS-1; then
     ctl output create headless
     wait_output HEADLESS-1
 fi
-ctl eval "hl.monitor({output='HEADLESS-1',mode='${1}@60',position='0x0',scale=${2:-1}}); hl.monitor({output='WAYLAND-1',disabled=true})"
+ctl eval "hl.monitor({output='HEADLESS-1',mode='${1}@60',position='0x0',scale=${2:-1}}); hl.monitor({output='WAYLAND-1',disabled=true})" 2>/dev/null || {
+    ctl keyword monitor "HEADLESS-1,${1}@60,0x0,${2:-1}" >/dev/null
+    ctl keyword monitor "WAYLAND-1,disable" >/dev/null
+}
 # Wait for workspace migration before restoring the previous active workspace.
 i=0
 while has_output WAYLAND-1; do
@@ -28,7 +31,7 @@ while has_output WAYLAND-1; do
 done
 case "$workspace" in
     ''|*[!0-9]*) ;;
-    *) ctl eval "hl.dispatch(hl.dsp.focus({workspace=$workspace}))" ;;
+    *) ctl eval "hl.dispatch(hl.dsp.focus({workspace=$workspace}))" 2>/dev/null || ctl dispatch workspace "$workspace" >/dev/null || true ;;
 esac
 i=0
 until ctl monitors | grep -A1 '^Monitor HEADLESS-1 ' | grep -q "^[[:space:]]*$1@"; do

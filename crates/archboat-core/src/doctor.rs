@@ -1232,4 +1232,15 @@ mod tests {
             CheckStatus::Warn
         );
     }
+
+    #[test]
+    fn test_check_status_serializes_as_snake_case() {
+        assert_eq!(serde_json::to_string(&CheckStatus::Pass).unwrap(), "\"pass\"");
+        assert_eq!(serde_json::to_string(&CheckStatus::Warn).unwrap(), "\"warn\"");
+        assert_eq!(serde_json::to_string(&CheckStatus::Fail).unwrap(), "\"fail\"");
+        assert_eq!(
+            serde_json::to_string(&CheckStatus::NotApplicable).unwrap(),
+            "\"not_applicable\""
+        );
+    }
 }

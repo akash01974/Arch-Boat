@@ -1456,7 +1456,27 @@ fn handle_pkg_action(paths: &Paths, cfg: &Config, action: PkgAction) -> ExitCode
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    run_cli(cli)
+    let keep_proxy = matches!(
+        cli.command,
+        Commands::Sandbox {
+            action: SandboxAction::Proxy
+        }
+    );
+    let warn_transient_proxy = matches!(
+        cli.command,
+        Commands::Create { .. } | Commands::Start { .. }
+    );
+    let code = run_cli(cli);
+    if !keep_proxy && archboat_core::sandbox_proxy::is_owned_by_current_process() {
+        if warn_transient_proxy && code == ExitCode::SUCCESS {
+            eprintln!(
+                "Note: ProxyOnly egress proxy was started only for this CLI command. \
+                 Run 'archboat sandbox proxy' (or keep archboat-gui open) for ongoing internet access."
+            );
+        }
+        archboat_core::sandbox_proxy::stop_if_running();
+    }
+    code
 }
 
 #[cfg(test)]

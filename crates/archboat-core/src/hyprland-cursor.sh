@@ -20,11 +20,11 @@ for path in "$XDG_RUNTIME_DIR"/hypr/*; do
     # Do not override or later unhide an intentionally invisible pointer.
     ctl getoption cursor:invisible | grep -qx 'bool: false' || exit 1
     restore() {
-        ctl eval 'hl.config({cursor={invisible=false}})' >/dev/null 2>&1 || true
+        ctl eval 'hl.config({cursor={invisible=false}})' >/dev/null 2>&1 || ctl keyword cursor:invisible false >/dev/null 2>&1 || true
     }
     trap restore EXIT
     trap 'exit 0' TERM INT HUP
-    ctl eval 'hl.config({cursor={invisible=true}})' >/dev/null
+    ctl eval 'hl.config({cursor={invisible=true}})' >/dev/null 2>&1 || ctl keyword cursor:invisible true >/dev/null
     ctl getoption cursor:invisible | grep -qx 'bool: true'
     echo ready
     cat >/dev/null

@@ -30,6 +30,8 @@ pub const CONTAINER_PROXY_URL: &str = "http://127.0.0.1:8118";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Read deadline for the request head.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Idle deadline for established HTTP/CONNECT relays so stalled peers do not pin slots forever.
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Deadline for each upstream TCP connect attempt.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -397,6 +399,9 @@ fn read_request_head(stream: &mut UnixStream) -> io::Result<Option<(String, Vec<
     let mut chunk = [0u8; 1024];
     loop {
         if let Some(end) = find_header_end(&buf) {
+            if end > MAX_HEADER_BYTES {
+                return Ok(None);
+            }
             let body = buf.split_off(end);
             let head = String::from_utf8_lossy(&buf).into_owned();
             return Ok(Some((head, body)));
@@ -422,14 +427,23 @@ fn write_and_close(client: &mut UnixStream, response: &[u8]) {
 }
 
 fn relay_connect(mut client: UnixStream, mut upstream: TcpStream, buffered: &[u8]) {
-    // CONNECT carries no request body, but forward anything that arrived with the head.
-    if !buffered.is_empty() {
-        let _ = upstream.write_all(buffered);
+    let _ = client.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = client.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = upstream.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = upstream.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
+
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .is_err()
+        || client.flush().is_err()
+    {
+        return;
     }
-    let _ = client.set_read_timeout(None);
-    let _ = client.set_write_timeout(None);
-    let _ = upstream.set_read_timeout(None);
-    let _ = upstream.set_write_timeout(None);
+
+    // CONNECT carries no request body, but forward anything that arrived with the head.
+    if !buffered.is_empty() && upstream.write_all(buffered).is_err() {
+        return;
+    }
 
     let Ok(mut upstream_read) = upstream.try_clone() else {
         return;
@@ -437,9 +451,6 @@ fn relay_connect(mut client: UnixStream, mut upstream: TcpStream, buffered: &[u8
     let Ok(mut client_write) = client.try_clone() else {
         return;
     };
-
-    let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-    let _ = client.flush();
 
     let to_upstream = thread::spawn(move || {
         let _ = io::copy(&mut client, &mut upstream);
@@ -460,6 +471,11 @@ fn relay_http(
     head: &str,
     buffered: &[u8],
 ) {
+    let _ = client.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = client.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = upstream.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = upstream.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
+
     let origin_path = target.origin_path.as_deref().unwrap_or("/");
     let mut request = Vec::with_capacity(head.len() + 64);
     request.extend_from_slice(target.method.as_bytes());
@@ -496,13 +512,14 @@ fn relay_http(
     let Ok(mut writer) = upstream.try_clone() else {
         return;
     };
-    thread::spawn(move || {
+    let to_upstream = thread::spawn(move || {
         let _ = io::copy(&mut reader, &mut writer);
         let _ = writer.shutdown(Shutdown::Write);
     });
     let _ = io::copy(&mut upstream, &mut client);
-    let _ = client.shutdown(Shutdown::Read);
+    let _ = client.shutdown(Shutdown::Both);
     let _ = client.flush();
+    let _ = to_upstream.join();
 }
 
 /// Shell command that publishes the proxy port inside the container.
@@ -520,10 +537,12 @@ pub fn build_container_proxy_forwarder_cmd() -> Vec<String> {
     ]
 }
 
+static SHARED_PROXY: std::sync::Mutex<Option<EgressProxyHandle>> =
+    std::sync::Mutex::new(None);
+
 /// Share a listener across GUI commands. A foreground CLI proxy can also own it.
 pub fn ensure_running(dir: &Path) -> Result<()> {
-    static SERVER: std::sync::Mutex<Option<EgressProxyHandle>> = std::sync::Mutex::new(None);
-    let mut server = SERVER
+    let mut server = SHARED_PROXY
         .lock()
         .map_err(|_| ArchBoatError::Environment("proxy state unavailable".into()))?;
     let socket = dir.join("egress.sock");
@@ -533,6 +552,21 @@ pub fn ensure_running(dir: &Path) -> Result<()> {
     server.take();
     *server = Some(EgressProxyHandle::start(dir)?);
     Ok(())
+}
+
+/// Returns true if the current process owns the shared egress proxy listener.
+pub fn is_owned_by_current_process() -> bool {
+    SHARED_PROXY
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false)
+}
+
+/// Stop and remove the shared proxy socket if owned by the current process.
+pub fn stop_if_running() {
+    if let Ok(mut server) = SHARED_PROXY.lock() {
+        server.take();
+    }
 }
 
 #[cfg(test)]
@@ -716,5 +750,37 @@ mod tests {
         assert!(!script.contains("pgrep -f 'socat"));
         assert!(script.contains("TCP-LISTEN:8118,bind=127.0.0.1,reuseaddr,fork"));
         assert!(script.contains("UNIX-CONNECT:/tmp/runtime/proxy/egress.sock"));
+    }
+
+    #[test]
+    fn test_read_request_head_rejects_headers_exceeding_max_header_bytes() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        // Split across a sub-1024 boundary so the final 1024-byte read lands strictly above MAX_HEADER_BYTES.
+        let prefix = b"GET http://example.com/ HTTP/1.1\r\nX-Pad: ";
+        let pad_len = MAX_HEADER_BYTES - prefix.len() + 64;
+        let suffix = format!("{}\r\n\r\n", "a".repeat(pad_len));
+        let handle = thread::spawn(move || {
+            let _ = writer.write_all(prefix);
+            let _ = writer.flush();
+            thread::sleep(Duration::from_millis(10));
+            let _ = writer.write_all(suffix.as_bytes());
+        });
+        let parsed = read_request_head(&mut reader).unwrap();
+        handle.join().unwrap();
+        assert!(
+            parsed.is_none(),
+            "request head exceeding MAX_HEADER_BYTES must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_shared_proxy_ensure_and_stop_cleans_socket() {
+        let dir = tempdir().expect("tempdir");
+        ensure_running(dir.path()).expect("ensure_running");
+        assert!(is_owned_by_current_process());
+        assert!(dir.path().join("egress.sock").exists());
+        stop_if_running();
+        assert!(!is_owned_by_current_process());
+        assert!(!dir.path().join("egress.sock").exists());
     }
 }
