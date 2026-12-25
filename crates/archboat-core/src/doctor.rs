@@ -1,12 +1,10 @@
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
 use serde::Serialize;
 
 use crate::config::{Config, Paths};
-use crate::docker::{inspect_container, ContainerInspectInfo};
+use crate::docker::{inspect_container, probe_statvfs, ContainerInspectInfo};
 use crate::security::{
     probe_host_security_support, HostSecuritySupport, NetworkMode, OperatingMode,
 };
@@ -443,27 +441,6 @@ fn probe_pactl_server() -> Option<String> {
         .lines()
         .find_map(|line| line.strip_prefix("Server Name:"))
         .map(|s| s.trim().to_string())
-}
-
-fn probe_statvfs(path: &Path) -> Option<(u64, u64)> {
-    let mut candidate = path;
-    loop {
-        if let Ok(cstr) = CString::new(candidate.as_os_str().as_bytes()) {
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) };
-            if rc == 0 {
-                let block_size = if stat.f_frsize > 0 {
-                    stat.f_frsize as u64
-                } else {
-                    stat.f_bsize as u64
-                };
-                let avail = (stat.f_bavail as u64).saturating_mul(block_size);
-                let total = (stat.f_blocks as u64).saturating_mul(block_size);
-                return Some((avail, total));
-            }
-        }
-        candidate = candidate.parent()?;
-    }
 }
 
 fn inspect_managed_label(args: &[&str]) -> ExistingResourceState {

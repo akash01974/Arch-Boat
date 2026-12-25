@@ -687,8 +687,8 @@ pub fn assert_managed_labels(
     Ok(())
 }
 
-/// Probe host `statvfs` available bytes for `path` (walking up parents if unreadable).
-pub fn probe_avail_bytes(path: &Path) -> Option<u64> {
+/// Probe host `statvfs` `(available_bytes, total_bytes)` for `path` (walking up parents if needed).
+pub fn probe_statvfs(path: &Path) -> Option<(u64, u64)> {
     let mut candidate = path;
     loop {
         if let Ok(cstr) = CString::new(candidate.as_os_str().as_bytes()) {
@@ -700,11 +700,18 @@ pub fn probe_avail_bytes(path: &Path) -> Option<u64> {
                 } else {
                     stat.f_bsize as u64
                 };
-                return Some((stat.f_bavail as u64).saturating_mul(block_size));
+                let avail = (stat.f_bavail as u64).saturating_mul(block_size);
+                let total = (stat.f_blocks as u64).saturating_mul(block_size);
+                return Some((avail, total));
             }
         }
         candidate = candidate.parent()?;
     }
+}
+
+/// Probe host `statvfs` available bytes for `path` (walking up parents if unreadable).
+pub fn probe_avail_bytes(path: &Path) -> Option<u64> {
+    probe_statvfs(path).map(|(avail, _)| avail)
 }
 
 pub fn evaluate_disk_gate(avail_bytes: u64, estimated_delta_bytes: u64) -> Result<u64> {

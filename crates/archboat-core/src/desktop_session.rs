@@ -28,7 +28,6 @@ pub const MAX_DESKTOP_HEIGHT: u32 = 4320;
 pub const CONTAINER_DESKTOP_DIR: &str = "/tmp/runtime/desktop";
 pub const CONTAINER_VNC_SOCKET: &str = "/tmp/runtime/desktop/vnc.sock";
 pub const DESKTOP_DISPLAY: &str = ":99";
-pub const DESKTOP_BACKEND_NAME: &str = "TigerVNC Xvnc + XFCE4";
 
 /// Arch Linux packages required for the TigerVNC + XFCE4 desktop environment.
 pub const DESKTOP_XFCE_PACKAGES: &[&str] = &[
@@ -500,15 +499,6 @@ pub fn build_custom_launch_cmd(cfg: &Config) -> Result<Vec<String>> {
         ));
     }
     Ok(cmd)
-}
-
-/// Build `xrandr --fb <W>x<H>` arguments for live resolution updates.
-pub fn build_xrandr_fb_args(width: u32, height: u32) -> Vec<String> {
-    vec![
-        "xrandr".to_string(),
-        "--fb".to_string(),
-        format!("{width}x{height}"),
-    ]
 }
 
 /// Build the `xrandr` shell command for live resolution updates on TigerVNC `Xvnc`.
@@ -1341,10 +1331,6 @@ mod tests {
         assert_eq!(desktop_app_command(&cfg, &app, Some(false)).unwrap(), app);
         cfg.mode = crate::security::OperatingMode::Isolated;
         assert!(desktop_app_command(&cfg, &app, None).is_err());
-        assert_eq!(
-            build_xrandr_fb_args(1600, 900),
-            vec!["xrandr", "--fb", "1600x900"]
-        );
         let resize_cmd = build_xrandr_resize_cmd(1366, 768);
         assert_eq!(resize_cmd[0], "sh");
         assert_eq!(resize_cmd[1], "-c");

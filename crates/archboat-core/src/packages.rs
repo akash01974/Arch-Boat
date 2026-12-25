@@ -275,11 +275,6 @@ pub fn parse_srcinfo_deps(srcinfo: &str) -> Vec<String> {
     deps.into_iter().collect()
 }
 
-/// Strip version comparison operators (`>=`, `<=`, `=`, `>`, `<`) for display or AUR lookup.
-pub fn strip_dep_version_constraint(dep: &str) -> &str {
-    dep.split(&['>', '<', '='][..]).next().unwrap_or(dep).trim()
-}
-
 /// Check AUR dependencies using a callback that simulates or runs `pacman` commands inside
 /// the container (`pacman -T` for installed virtual/versioned deps, `pacman -Sp` for repo
 /// virtual `provides`).

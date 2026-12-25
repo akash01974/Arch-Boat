@@ -78,7 +78,6 @@ pub fn run() {
             commands::desktop_initial_tab,
             commands::desktop_set_fullscreen,
             commands::desktop_is_fullscreen,
-            commands::desktop_work_area,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ArchBoat GUI");

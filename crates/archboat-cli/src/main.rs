@@ -676,7 +676,10 @@ fn run_cli(cli: Cli) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                     cfg.autostart = true;
-                    let _ = cfg.save(&paths.config_file);
+                    if let Err(e) = cfg.save(&paths.config_file) {
+                        eprintln!("Warning: autostart enabled, but failed to save config.toml: {e}");
+                        return ExitCode::FAILURE;
+                    }
                     println!("Enabled autostart user service.");
                     ExitCode::SUCCESS
                 }
@@ -686,7 +689,10 @@ fn run_cli(cli: Cli) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                     cfg.autostart = false;
-                    let _ = cfg.save(&paths.config_file);
+                    if let Err(e) = cfg.save(&paths.config_file) {
+                        eprintln!("Warning: autostart disabled, but failed to save config.toml: {e}");
+                        return ExitCode::FAILURE;
+                    }
                     println!("Disabled autostart user service.");
                     ExitCode::SUCCESS
                 }
@@ -1431,16 +1437,21 @@ fn handle_pkg_action(paths: &Paths, cfg: &Config, action: PkgAction) -> ExitCode
                             "Pending AUR packages requiring PKGBUILD review: {}",
                             report.pending_aur.join(", ")
                         );
+                        let mut aur_failed = false;
                         if io::stdin().is_terminal() {
                             for pkg in &report.pending_aur {
                                 let ans = prompt_line(&format!("Review AUR package '{pkg}' now? [y/N]: "));
                                 if ans
                                     .as_deref()
                                     .is_some_and(|s| s.eq_ignore_ascii_case("y") || s.eq_ignore_ascii_case("yes"))
+                                    && handle_aur_install_reviewed(paths, cfg, pkg) != ExitCode::SUCCESS
                                 {
-                                    let _ = handle_aur_install_reviewed(paths, cfg, pkg);
+                                    aur_failed = true;
                                 }
                             }
+                        }
+                        if aur_failed {
+                            return ExitCode::FAILURE;
                         }
                     }
                     ExitCode::SUCCESS

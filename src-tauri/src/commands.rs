@@ -964,13 +964,6 @@ pub struct WindowGeometryState {
     pub pre_fullscreen_size: Mutex<Option<tauri::PhysicalSize<u32>>>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct WorkAreaInfo {
-    pub logical_width: u32,
-    pub logical_height: u32,
-    pub scale_factor: f64,
-}
-
 /// Clamp a window inside the monitor's usable work area (excluding Hyprland panels/docks).
 pub fn clamp_window_to_work_area(window: &tauri::WebviewWindow, prefer_desktop_size: bool) {
     let Ok(Some(monitor)) = window.current_monitor().or_else(|_| window.primary_monitor()) else {
@@ -1062,22 +1055,6 @@ pub fn desktop_set_fullscreen(
 #[tauri::command]
 pub fn desktop_is_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
     window.is_fullscreen().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn desktop_work_area(window: tauri::WebviewWindow) -> Result<WorkAreaInfo, String> {
-    let monitor = window
-        .current_monitor()
-        .or_else(|_| window.primary_monitor())
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "No active monitor found".to_string())?;
-    let work = monitor.work_area();
-    let scale = monitor.scale_factor().max(1.0);
-    Ok(WorkAreaInfo {
-        logical_width: ((work.size.width as f64) / scale).round() as u32,
-        logical_height: ((work.size.height as f64) / scale).round() as u32,
-        scale_factor: scale,
-    })
 }
 
 #[cfg(test)]

@@ -387,7 +387,6 @@ fn test_rebuild_image_flattens_snapshots_on_test_resources() {
             is_test: true,
             minimal_test_image: true,
             session_override: Some(session),
-            ..Default::default()
         },
     )
     .unwrap();

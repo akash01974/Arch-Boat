@@ -346,8 +346,4 @@ export const api = {
   desktopSetFullscreen: (fullscreen: boolean) =>
     invoke<boolean>('desktop_set_fullscreen', { fullscreen }),
   desktopIsFullscreen: () => invoke<boolean>('desktop_is_fullscreen'),
-  desktopWorkArea: () =>
-    invoke<{ logical_width: number; logical_height: number; scale_factor: number }>(
-      'desktop_work_area',
-    ),
 };

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -104,7 +104,6 @@ pub struct StartOptions {
 pub struct UpdateOptions {
     pub rebuild_image: bool,
     pub confirm_rebuild: bool,
-    pub aur: bool,
     pub is_test: bool,
     pub minimal_test_image: bool,
     pub session_override: Option<HostSession>,
@@ -1238,7 +1237,17 @@ pub fn status(paths: &Paths, cfg: &Config) -> Result<LifecycleStatus> {
     let info = inspect_container(&cfg.container_name)?;
     let vol_labels = inspect_volume_labels(&cfg.home_volume)?;
     let session = resolve_session(cfg, None);
-    let validated = validate_all_shared_folders(cfg).unwrap_or_default();
+    let validated = match validate_all_shared_folders(cfg) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = append_log(
+                &paths.logs_dir,
+                "WARN",
+                &format!("Shared folder validation failed during status check: {err}"),
+            );
+            Vec::new()
+        }
+    };
     let gpu_mode = detect_gpu_mode();
     let dri_gids = sorted_dri_gids(&session);
     let desired_hash = compute_config_hash(
@@ -1441,7 +1450,14 @@ pub fn update(paths: &Paths, cfg: &Config, opts: &UpdateOptions) -> Result<()> {
         "-Syu".to_string(),
         "--noconfirm".to_string(),
     ])?;
-    let _ = crate::packages::sync_manifest_from_container(paths, cfg);
+    if let Err(err) = crate::packages::sync_manifest_from_container(paths, cfg) {
+        let _ = append_log(
+            &paths.logs_dir,
+            "WARN",
+            &format!("Packages updated, but failed to sync packages.toml: {err}"),
+        );
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1785,9 +1801,6 @@ pub fn delete_managed_snapshot(
     remove_managed_image(image_id, Some(instance), require_test_role)
 }
 
-#[allow(dead_code)]
-fn _unused_btreemap(_m: BTreeMap<String, String>) {}
-
 fn prepare_network(paths: &Paths, cfg: &Config) -> Result<()> {
     use crate::security::NetworkMode;
     if !cfg.mode.is_sandbox() {
@@ -1882,6 +1895,7 @@ fn initialize_runtime(cfg: &Config, minimal: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use crate::session::SessionType;
     use std::os::unix::net::UnixListener;
     use tempfile::tempdir;

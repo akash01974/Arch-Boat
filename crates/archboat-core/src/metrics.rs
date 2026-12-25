@@ -1,12 +1,9 @@
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::docker::{docker_root_dir, list_managed_snapshots, DockerCli};
+use crate::docker::{docker_root_dir, list_managed_snapshots, probe_statvfs, DockerCli};
 use crate::{ArchBoatError, Result};
 
 /// Live CPU, memory, and network usage parsed from `docker stats --no-stream`.
@@ -123,22 +120,6 @@ pub fn collect_container_metrics(container: &str) -> Result<Option<ContainerMetr
     parse_docker_stats_json(trimmed).map(Some)
 }
 
-fn statvfs_bytes(path: &Path) -> (u64, u64) {
-    let probe = if path.exists() { path } else { Path::new("/") };
-    let Ok(cstr) = CString::new(probe.as_os_str().as_bytes()) else {
-        return (0, 0);
-    };
-    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut vfs) };
-    if rc != 0 {
-        return (0, 0);
-    }
-    let frsize = vfs.f_frsize as u64;
-    let free = (vfs.f_bavail as u64).saturating_mul(frsize);
-    let total = (vfs.f_blocks as u64).saturating_mul(frsize);
-    (free, total)
-}
-
 fn query_image_size_bytes(image_ref: &str) -> u64 {
     DockerCli::run_capture(&[
         "image".to_string(),
@@ -154,7 +135,7 @@ fn query_image_size_bytes(image_ref: &str) -> u64 {
 
 /// Collect host filesystem free/total bytes plus image, home volume, and snapshot sizes.
 pub fn collect_disk_metrics(cfg: &Config) -> DiskMetrics {
-    let (host_free_bytes, host_total_bytes) = statvfs_bytes(&docker_root_dir());
+    let (host_free_bytes, host_total_bytes) = probe_statvfs(&docker_root_dir()).unwrap_or((0, 0));
     let docker_image_bytes = query_image_size_bytes(&cfg.image_name);
 
     let snapshot_bytes = list_managed_snapshots(&cfg.container_name, "snapshot")
