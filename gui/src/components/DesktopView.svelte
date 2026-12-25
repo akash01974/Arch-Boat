@@ -10,8 +10,9 @@
 
   interface Props {
     onFullscreenChange?: (fullscreen: boolean) => void;
+    openSetup?: () => void;
   }
-  let { onFullscreenChange }: Props = $props();
+  let { onFullscreenChange, openSetup }: Props = $props();
 
   const RESOLUTIONS = ['1280x720', '1280x800', '1366x768', '1600x900', '1920x1080', '1920x1200', '2560x1440', '2560x1600', '3840x2160'];
 
@@ -26,6 +27,7 @@
   let frameWidth = $state(0);
   let frameHeight = $state(0);
   let isolated = $state(false);
+  let containerExists = $state(true);
   let needsRecreation = $state(false);
   const density = $derived(devicePixelRatio.current ?? 1);
   const layout = $derived(pixelLayout(viewWidth, viewHeight, frameWidth, frameHeight, density, nativeSize));
@@ -140,6 +142,7 @@
       ]);
       status = s;
       if (containerStatus) {
+        containerExists = containerStatus.container_exists;
         needsRecreation = containerStatus.needs_reconciliation;
       }
       return s;
@@ -773,15 +776,26 @@
   >
     {#if !connected && !connecting}
       <div class="desktop-placeholder">
-        <p class="muted" style="margin: 0 0 12px;">
-          {canConnect
-            ? (status?.running ? 'Your desktop is running.' : 'Connect to start the desktop session.')
-            : 'Choose a window manager in Controls to install your desktop.'}
-        </p>
-        {#if canConnect}
-          <button class="primary" onclick={connectDisplay} disabled={busy}>
-            Connect
-          </button>
+        {#if !containerExists}
+          <p class="muted" style="margin: 0 0 12px;">
+            No ArchBoat container exists yet. Create one first to install and run a virtual desktop.
+          </p>
+          {#if openSetup}
+            <button class="primary" onclick={openSetup}>
+              Create container
+            </button>
+          {/if}
+        {:else}
+          <p class="muted" style="margin: 0 0 12px;">
+            {canConnect
+              ? (status?.running ? 'Your desktop is running.' : 'Connect to start the desktop session.')
+              : 'Choose a window manager in Controls to install your desktop.'}
+          </p>
+          {#if canConnect}
+            <button class="primary" onclick={connectDisplay} disabled={busy}>
+              Connect
+            </button>
+          {/if}
         {/if}
       </div>
     {/if}

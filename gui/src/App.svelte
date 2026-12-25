@@ -29,17 +29,28 @@
   let containerRunning = $state(false);
   let containerExists = $state(false);
 
-  onMount(async () => {
+  async function refreshSidebarStatus() {
     try {
-      const [status, initialTab, cfg] = await Promise.all([
+      const [status, cfg] = await Promise.all([
         api.getStatus(),
-        api.desktopInitialTab().catch(() => 'dashboard' as const),
         api.getConfig().catch(() => null),
       ]);
       containerExists = status.container_exists;
       containerRunning = status.container_running;
       if (cfg) containerName = cfg.container_name;
-      if (!status.container_exists) {
+      return status;
+    } catch {
+      return null;
+    }
+  }
+
+  onMount(async () => {
+    try {
+      const [status, initialTab] = await Promise.all([
+        refreshSidebarStatus(),
+        api.desktopInitialTab().catch(() => 'dashboard' as const),
+      ]);
+      if (!status || !status.container_exists) {
         tab = 'setup';
       } else if (initialTab === 'desktop') {
         // An unavailable host audio socket need not block the private viewer.
@@ -84,11 +95,11 @@
     class:desktop-fullscreen={tab === 'desktop' && desktopFullscreen}
   >
     {#if tab === 'setup'}
-      <SetupWizard onDone={() => (tab = 'dashboard')} />
+      <SetupWizard onDone={() => { void refreshSidebarStatus(); tab = 'dashboard'; }} />
     {:else if tab === 'dashboard'}
-      <Dashboard openDesktop={() => (tab = 'desktop')} />
+      <Dashboard openDesktop={() => (tab = 'desktop')} openSetup={() => (tab = 'setup')} />
     {:else if tab === 'desktop'}
-      <DesktopView onFullscreenChange={(fs) => (desktopFullscreen = fs)} />
+      <DesktopView onFullscreenChange={(fs) => (desktopFullscreen = fs)} openSetup={() => (tab = 'setup')} />
     {:else if tab === 'sandbox'}
       <SandboxView />
     {:else if tab === 'apps'}
@@ -98,7 +109,7 @@
     {:else if tab === 'logs'}
       <LogsView />
     {:else if tab === 'settings'}
-      <SettingsView />
+      <SettingsView openSetup={() => (tab = 'setup')} />
     {/if}
   </main>
 </div>

@@ -9,8 +9,8 @@
   let message = $state('');
   let error = $state('');
   let purge: HTMLDialogElement;
-  let { openDesktop }: { openDesktop: () => void } = $props();
-  import { Monitor, Terminal, RefreshCw, Play, Square, Cpu, MemoryStick, HardDrive, ArrowUpCircle, Trash2 } from "@lucide/svelte";
+  let { openDesktop, openSetup }: { openDesktop: () => void; openSetup: () => void } = $props();
+  import { Monitor, Terminal, RefreshCw, Play, Plus, Square, Cpu, MemoryStick, HardDrive, ArrowUpCircle, Trash2 } from "@lucide/svelte";
   let confirmText = $state('');
 
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -115,7 +115,9 @@
     </div>
     <p class="muted">{cfg?.image_name ?? '…'} · {cfg?.mode ?? '…'} mode</p>
     <div class="row">
-      {#if running}
+      {#if status && !status.container_exists}
+        <button class="primary" disabled={busy} onclick={openSetup}><Plus size={16}/>Create container</button>
+      {:else if running}
         <button class="primary" disabled={busy} onclick={openDesktop}><Monitor size={16}/>Open desktop</button>
       {:else}
         <button class="primary" disabled={busy || !status} onclick={() => runAction('start')}><Play size={16}/>Start container</button>
@@ -126,7 +128,7 @@
       {/if}
     </div>
   </div>
-  <button class="preview" onclick={openDesktop} aria-label="View desktop">
+  <button class="preview" onclick={() => (status?.container_exists ? openDesktop() : openSetup())} aria-label={status?.container_exists ? 'View desktop' : 'Create container'}>
     <img src="/harbor.png" alt="" />
     <span>{cfg?.desktop.wm ?? 'Desktop'} · {cfg?.desktop.resolution ?? 'Auto'}</span>
   </button>

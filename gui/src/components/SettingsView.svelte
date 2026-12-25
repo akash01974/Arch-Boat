@@ -28,6 +28,8 @@
     type QuickFolder,
   } from '../lib/api';
 
+  let { openSetup }: { openSetup?: () => void } = $props();
+
   const DISPLAY_SCALES = [100, 125, 150, 175, 200] as const;
   const RESOLUTIONS = [
     '1280x720',
@@ -320,9 +322,15 @@
       <button onclick={saveOnly} disabled={!cfg || saving || applying} aria-busy={saving}>
         <Save size={15} aria-hidden="true" /> {saving ? 'Saving...' : 'Save'}
       </button>
-      <button class="primary" onclick={openApply} disabled={!cfg || saving || applying}>
-        <RotateCcw size={15} aria-hidden="true" /> Apply &amp; Recreate
-      </button>
+      {#if status && !status.container_exists && openSetup}
+        <button class="primary" onclick={openSetup} disabled={saving || applying}>
+          <Plus size={15} aria-hidden="true" /> Create Container
+        </button>
+      {:else}
+        <button class="primary" onclick={openApply} disabled={!cfg || saving || applying}>
+          <RotateCcw size={15} aria-hidden="true" /> Apply &amp; Recreate
+        </button>
+      {/if}
     </div>
   </div>
 </div>

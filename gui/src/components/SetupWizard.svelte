@@ -92,46 +92,9 @@
   <div class="error-banner" role="alert">{error}</div>
 {/if}
 
-{#if report}
-  <section class="section" aria-labelledby="checks-heading">
-    <div class="section-head">
-      <h3 id="checks-heading">Environment Checks</h3>
-    </div>
-    <div class="grid-2">
-      {#each report.checks as check (check.id)}
-        <div class="card check-card">
-          <div class="between check-head">
-            <strong>{check.name}</strong>
-            <span
-              class="badge"
-              class:pass={check.status === 'Pass'}
-              class:warn={check.status === 'Warn'}
-              class:fail={check.status === 'Fail'}
-            >
-              {check.status === 'NotApplicable' ? 'N/A' : check.status.toUpperCase()}
-            </span>
-          </div>
-          <div class="check-summary">{check.summary}</div>
-          {#each check.details as d}
-            <div class="muted mono check-detail">{d}</div>
-          {/each}
-          {#if check.fix}
-            <div class="row fix-row">
-              <code class="mono fix-code">{check.fix}</code>
-              <button aria-label={`Copy fix for ${check.name}`} onclick={() => copyText(check.fix!)}>
-                <Copy size={14} aria-hidden="true" /> Copy
-              </button>
-            </div>
-          {/if}
-        </div>
-      {/each}
-    </div>
-  </section>
-{/if}
-
 <section class="section" aria-labelledby="firstrun-heading">
   <div class="section-head">
-    <h3 id="firstrun-heading">First-run configuration</h3>
+    <h3 id="firstrun-heading">Create ArchBoat Container</h3>
     <span class="muted count">
       {status?.container_exists ? status.container_status : 'Not created'}
     </span>
@@ -222,6 +185,43 @@
     {/if}
   </div>
 </section>
+
+{#if report}
+  <section class="section" aria-labelledby="checks-heading">
+    <div class="section-head">
+      <h3 id="checks-heading">Environment Checks</h3>
+    </div>
+    <div class="grid-2">
+      {#each report.checks as check (check.id)}
+        <div class="card check-card">
+          <div class="between check-head">
+            <strong>{check.name}</strong>
+            <span
+              class="badge"
+              class:pass={check.status === 'Pass'}
+              class:warn={check.status === 'Warn'}
+              class:fail={check.status === 'Fail'}
+            >
+              {check.status === 'NotApplicable' ? 'N/A' : check.status.toUpperCase()}
+            </span>
+          </div>
+          <div class="check-summary">{check.summary}</div>
+          {#each check.details as d}
+            <div class="muted mono check-detail">{d}</div>
+          {/each}
+          {#if check.fix}
+            <div class="row fix-row">
+              <code class="mono fix-code">{check.fix}</code>
+              <button aria-label={`Copy fix for ${check.name}`} onclick={() => copyText(check.fix!)}>
+                <Copy size={14} aria-hidden="true" /> Copy
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/each}
+    </div>
+  </section>
+{/if}
 
 {#if !report && !error}
   <div class="muted empty-state">
