@@ -818,7 +818,8 @@ pub fn write_icon_bytes_safely(
     Ok(dest)
 }
 
-/// Resolve and stream an icon from inside `container` without `docker cp -L`.
+/// Resolve, validate, and stream an icon from inside `container` in one `docker exec` call
+/// (avoiding `docker cp -L` and multi-exec TOCTOU races).
 pub fn copy_icon_safely(
     container: &str,
     icon_spec: &str,
@@ -831,100 +832,95 @@ pub fn copy_icon_safely(
         return Ok(None);
     }
 
-    let resolved = if trimmed.starts_with('/') {
-        let out = Command::new("docker")
-            .args(["exec", container, "realpath", "-e", "--", trimmed])
-            .output()
-            .map_err(|e| ArchBoatError::DockerCommand {
-                command: "realpath".to_string(),
-                message: e.to_string(),
-            })?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    } else {
-        // Search standard icon paths inside container without shell interpolation of icon_spec.
-        let script = r#"
-name="$1"
-for base in /home/dev/.local/share/icons/hicolor /usr/share/icons/hicolor /usr/share/icons; do
-  for ext in svg png xpm; do
-    p=$(find "$base" -maxdepth 4 \( -type f -o -type l \) -name "$name.$ext" 2>/dev/null | head -n 1)
-    if [ -n "$p" ]; then realpath -e "$p" && exit 0; fi
-  done
-done
-for ext in svg png xpm; do
-  if [ -e "/usr/share/pixmaps/$name.$ext" ]; then realpath -e "/usr/share/pixmaps/$name.$ext" && exit 0; fi
-done
-exit 1
-"#;
-        let out = Command::new("docker")
-            .args([
-                "exec",
-                container,
-                "sh",
-                "-c",
-                script,
-                "archboat-icon",
-                trimmed,
-            ])
-            .output()
-            .map_err(|e| ArchBoatError::DockerCommand {
-                command: "find-icon".to_string(),
-                message: e.to_string(),
-            })?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
+    let script = format!(
+        r#"
+spec="$1"
+resolved=""
+case "$spec" in
+  /*)
+    resolved=$(realpath -e -- "$spec" 2>/dev/null) || exit 4
+    ;;
+  *)
+    for base in /home/dev/.local/share/icons/hicolor /usr/share/icons/hicolor /usr/share/icons; do
+      for ext in svg png xpm; do
+        p=$(find "$base" -maxdepth 4 \( -type f -o -type l \) -name "$spec.$ext" 2>/dev/null | head -n 1)
+        if [ -n "$p" ]; then
+          resolved=$(realpath -e -- "$p" 2>/dev/null) && break 2
+        fi
+      done
+    done
+    if [ -z "$resolved" ]; then
+      for ext in svg png xpm; do
+        if [ -e "/usr/share/pixmaps/$spec.$ext" ]; then
+          resolved=$(realpath -e -- "/usr/share/pixmaps/$spec.$ext" 2>/dev/null) && break
+        fi
+      done
+    fi
+    [ -n "$resolved" ] || exit 4
+    ;;
+esac
+case "$resolved" in
+  /usr/share/icons/*|/usr/share/pixmaps/*|/home/dev/.local/share/icons/*) ;;
+  *) exit 5 ;;
+esac
+[ -f "$resolved" ] && [ ! -L "$resolved" ] || exit 6
+size=$(stat -c %s -- "$resolved" 2>/dev/null) || exit 6
+[ "$size" -le {max} ] || exit 7
+printf '%s\0' "$resolved"
+exec head -c {limit} -- "$resolved"
+"#,
+        max = MAX_ICON_BYTES,
+        limit = MAX_ICON_BYTES + 1
+    );
 
-    let ext = validate_container_icon_candidate(&resolved)?;
-
-    // Verify regular file and size <= MAX_ICON_BYTES inside container before streaming bytes.
-    let stat_out = DockerCli::run_capture(&[
-        "exec".to_string(),
-        container.to_string(),
-        "stat".to_string(),
-        "-c".to_string(),
-        "%F:%s".to_string(),
-        resolved.clone(),
-    ])?;
-    let stat_trimmed = stat_out.trim();
-    let Some((ftype, size_str)) = stat_trimmed.split_once(':') else {
-        return Err(invalid_desktop("unexpected stat output for icon"));
-    };
-    if ftype != "regular file" {
-        return Err(invalid_desktop(format!(
-            "container icon '{resolved}' is not a regular file ({ftype})"
-        )));
-    }
-    let size: usize = size_str
-        .parse()
-        .map_err(|_| invalid_desktop("invalid icon byte size"))?;
-    if size > MAX_ICON_BYTES {
-        return Err(invalid_desktop(format!(
-            "container icon '{resolved}' ({size} bytes) exceeds 5 MiB limit"
-        )));
-    }
-
-    let bytes_out = Command::new("docker")
-        .args(["exec", container, "cat", "--", &resolved])
+    let out = Command::new("docker")
+        .args(["exec", container, "sh", "-c", &script, "archboat-icon", trimmed])
         .output()
         .map_err(|e| ArchBoatError::DockerCommand {
-            command: "cat-icon".to_string(),
+            command: "copy-icon".to_string(),
             message: e.to_string(),
         })?;
-    if !bytes_out.status.success() {
-        return Err(ArchBoatError::DockerCommand {
-            command: "cat-icon".to_string(),
-            message: String::from_utf8_lossy(&bytes_out.stderr)
-                .trim()
-                .to_string(),
-        });
+
+    match out.status.code() {
+        Some(0) => {}
+        Some(4) => return Ok(None),
+        Some(5) => {
+            return Err(invalid_desktop(
+                "container icon resolves outside allowed icon roots",
+            ));
+        }
+        Some(6) => {
+            return Err(invalid_desktop("container icon is not a regular file"));
+        }
+        Some(7) => {
+            return Err(invalid_desktop(format!(
+                "container icon exceeds {} byte limit",
+                MAX_ICON_BYTES
+            )));
+        }
+        _ => {
+            return Err(ArchBoatError::DockerCommand {
+                command: "copy-icon".to_string(),
+                message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
     }
 
-    let written = write_icon_bytes_safely(icons_dir, app_id, ext, &bytes_out.stdout)?;
+    let Some(nul_pos) = out.stdout.iter().position(|&b| b == 0) else {
+        return Err(invalid_desktop("malformed icon stream header"));
+    };
+    let resolved = std::str::from_utf8(&out.stdout[..nul_pos])
+        .map_err(|_| invalid_desktop("non-UTF-8 icon path"))?;
+    let bytes = &out.stdout[nul_pos + 1..];
+    let ext = validate_container_icon_candidate(resolved)?;
+    if bytes.len() > MAX_ICON_BYTES {
+        return Err(invalid_desktop(format!(
+            "container icon '{resolved}' exceeds {} byte limit",
+            MAX_ICON_BYTES
+        )));
+    }
+
+    let written = write_icon_bytes_safely(icons_dir, app_id, ext, bytes)?;
     Ok(Some(written))
 }
 
@@ -1193,6 +1189,51 @@ fn find_container_app_by_id(paths: &Paths, cfg: &Config, app_id: &str) -> Result
         })
 }
 
+/// Write a managed host `.desktop` file atomically without following symlinks (`O_NOFOLLOW`).
+pub fn write_host_desktop_safely(
+    applications_dir: &Path,
+    app_id: &str,
+    rendered: &str,
+) -> Result<PathBuf> {
+    let clean_id = sanitize_app_id(app_id)?;
+    fs::create_dir_all(applications_dir).map_err(|source| ArchBoatError::Io {
+        path: applications_dir.to_path_buf(),
+        source,
+    })?;
+    let dest = applications_dir.join(format!("archboat-{clean_id}.desktop"));
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(invalid_desktop(format!(
+                "refusing to overwrite symlinked desktop target {}",
+                dest.display()
+            )));
+        }
+    }
+    let tmp_path = applications_dir.join(format!(".archboat-{clean_id}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
+            .map_err(|source| ArchBoatError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        f.write_all(rendered.as_bytes()).map_err(|source| ArchBoatError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    }
+    fs::rename(&tmp_path, &dest).map_err(|source| ArchBoatError::Io {
+        path: dest.clone(),
+        source,
+    })?;
+    Ok(dest)
+}
+
 /// Export a container `.desktop` app to `<applications_dir>/archboat-<app-id>.desktop` and copy
 /// its icon safely into `paths.icons_dir`.
 pub fn export_app(
@@ -1221,17 +1262,7 @@ pub fn export_app(
         app.prime,
     )?;
 
-    fs::create_dir_all(&paths.applications_dir).map_err(|source| ArchBoatError::Io {
-        path: paths.applications_dir.clone(),
-        source,
-    })?;
-    let dest = paths
-        .applications_dir
-        .join(format!("archboat-{}.desktop", app.app_id));
-    fs::write(&dest, rendered).map_err(|source| ArchBoatError::Io {
-        path: dest.clone(),
-        source,
-    })?;
+    let dest = write_host_desktop_safely(&paths.applications_dir, &app.app_id, &rendered)?;
 
     // Validate with `desktop-file-validate` when installed on host.
     if let Ok(out) = Command::new("desktop-file-validate").arg(&dest).output() {
@@ -1719,5 +1750,24 @@ mod tests {
         sort_apps_by_usage(&mut apps);
         let ids: Vec<_> = apps.iter().map(|a| a.app_id.as_str()).collect();
         assert_eq!(ids, vec!["a", "c", "b"]);
+    }
+
+    #[test]
+    fn test_write_host_desktop_safely_refuses_symlink_target() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let apps = tmp.path().join("applications");
+        fs::create_dir_all(&apps).unwrap();
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, "do-not-overwrite").unwrap();
+
+        let evil_link = apps.join("archboat-evil.desktop");
+        symlink(&secret, &evil_link).unwrap();
+
+        assert!(write_host_desktop_safely(&apps, "evil", "[Desktop Entry]\n").is_err());
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "do-not-overwrite");
+
+        let ok = write_host_desktop_safely(&apps, "good", "[Desktop Entry]\n").unwrap();
+        assert_eq!(fs::read_to_string(&ok).unwrap(), "[Desktop Entry]\n");
     }
 }

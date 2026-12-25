@@ -1370,6 +1370,16 @@ pub fn destroy(
     confirmed_volume_name: Option<&str>,
     require_test_role: bool,
 ) -> Result<()> {
+    if purge_home && confirmed_volume_name != Some(cfg.home_volume.as_str()) {
+        return Err(ArchBoatError::ConfirmationRequired(
+            cfg.home_volume.clone(),
+            format!(
+                "Deleting volume '{}' will permanently erase /home/dev. Confirm by passing volume name.",
+                cfg.home_volume
+            ),
+        ));
+    }
+
     remove_managed_container(
         &cfg.container_name,
         Some(&cfg.container_name),
@@ -1378,15 +1388,6 @@ pub fn destroy(
     remove_runtime_mount_state(paths, &cfg.container_name);
 
     if purge_home {
-        if confirmed_volume_name != Some(cfg.home_volume.as_str()) {
-            return Err(ArchBoatError::ConfirmationRequired(
-                cfg.home_volume.clone(),
-                format!(
-                    "Deleting volume '{}' will permanently erase /home/dev. Confirm by passing volume name.",
-                    cfg.home_volume
-                ),
-            ));
-        }
         // Strictly check archboat.managed=true label; NEVER delete an unlabeled volume even if name matches config.
         remove_managed_volume(&cfg.home_volume, Some(&cfg.home_volume), require_test_role)?;
         let wl = wayland_symlink_path(paths);
@@ -2115,6 +2116,27 @@ mod tests {
             rw: true,
         });
         assert!(verify_recreated_container_health(Some(&info), &desktop_cfg).is_ok());
+    }
+
+    #[test]
+    fn test_destroy_purge_home_validates_confirmation_before_touching_state() {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::from_roots(tmp.path(), tmp.path());
+        let cfg = Config {
+            container_name: "archboat-nonexistent-confirm-test".to_string(),
+            home_volume: "archboat-nonexistent-home-test".to_string(),
+            ..Default::default()
+        };
+        let state_file = runtime_state_path(&paths, &cfg.container_name);
+        std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        std::fs::write(&state_file, "{}").unwrap();
+
+        let err = destroy(&paths, &cfg, true, Some("wrong-name"), false).unwrap_err();
+        assert!(matches!(err, ArchBoatError::ConfirmationRequired(_, _)));
+        assert!(
+            state_file.exists(),
+            "destroy --purge-home must validate confirmation before removing container or runtime state"
+        );
     }
 }
 

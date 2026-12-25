@@ -455,19 +455,29 @@ struct AurRpcResult {
     num_votes: Option<u64>,
 }
 
-/// Query AUR RPC v5 search endpoint.
-pub fn search_aur(query: &str) -> Result<Vec<AurSearchEntry>> {
+fn validate_aur_search_query(query: &str) -> Result<&str> {
     let q = query.trim();
-    if q.is_empty() || q.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if q.is_empty()
+        || q.contains("..")
+        || !q
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '+' | '-'))
+    {
         return Err(ArchBoatError::PackageCommand {
             command: "aur-rpc-search".to_string(),
-            message: "AUR search query must be a single non-empty keyword without whitespace"
+            message: "AUR search query must be a single keyword containing only [A-Za-z0-9@._+-]"
                 .to_string(),
         });
     }
+    Ok(q)
+}
+
+/// Query AUR RPC v5 search endpoint.
+pub fn search_aur(query: &str) -> Result<Vec<AurSearchEntry>> {
+    let q = validate_aur_search_query(query)?;
     let url = format!("https://aur.archlinux.org/rpc/v5/search/{q}");
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "20", &url])
+        .args(["-g", "-fsSL", "--max-time", "20", &url])
         .output()
         .map_err(|e| ArchBoatError::PackageCommand {
             command: format!("curl {url}"),
@@ -640,16 +650,13 @@ pub fn fetch_aur_preview(cfg: &Config, pkgname: &str) -> Result<AurPreview> {
         )?;
     }
 
-    let pkgbuild = docker_exec_capture(
-        &cfg.container_name,
-        &["cat".to_string(), format!("{pkgdir}/PKGBUILD")],
+    let pkgbuild = validate_review_file(
+        "PKGBUILD",
+        docker_exec_capture(
+            &cfg.container_name,
+            &["cat".to_string(), format!("{pkgdir}/PKGBUILD")],
+        )?,
     )?;
-    if pkgbuild.len() > MAX_REVIEW_FILE_BYTES {
-        return Err(ArchBoatError::PackageCommand {
-            command: "fetch_aur_preview".to_string(),
-            message: format!("PKGBUILD exceeds {} bytes review limit", MAX_REVIEW_FILE_BYTES),
-        });
-    }
 
     let srcinfo = match docker_exec_capture(
         &cfg.container_name,
@@ -671,20 +678,18 @@ pub fn fetch_aur_preview(cfg: &Config, pkgname: &str) -> Result<AurPreview> {
     let deps = parse_srcinfo_deps(&srcinfo);
     let dep_report = check_aur_deps_with_provides(&cfg.container_name, &deps)?;
 
-    // Check for `.install` file declared in PKGBUILD or `<pkgname>.install`.
-    let install_name = parse_install_filename(&pkgbuild).unwrap_or_else(|| format!("{pkgname}.install"));
+    // Check for `.install` file declared in .SRCINFO (expanded), PKGBUILD, or `<pkgname>.install`.
+    let install_name = resolve_install_filename(&srcinfo, &pkgbuild, pkgname);
     let install_path = format!("{pkgdir}/{install_name}");
-    let install_script = match docker_exec_status_output(&cfg.container_name, &["test", "-f", &install_path]) {
-        Ok((0, _)) => {
-            let content = docker_exec_capture(&cfg.container_name, &["cat".to_string(), install_path])?;
-            if content.len() > MAX_REVIEW_FILE_BYTES {
-                Some(content[..MAX_REVIEW_FILE_BYTES].to_string())
-            } else {
-                Some(content)
+    let install_script =
+        match docker_exec_status_output(&cfg.container_name, &["test", "-f", &install_path]) {
+            Ok((0, _)) => {
+                let content =
+                    docker_exec_capture(&cfg.container_name, &["cat".to_string(), install_path])?;
+                Some(validate_review_file(&install_name, content)?)
             }
-        }
-        _ => None,
-    };
+            _ => None,
+        };
 
     Ok(AurPreview {
         pkgname: pkgname.to_string(),
@@ -694,7 +699,48 @@ pub fn fetch_aur_preview(cfg: &Config, pkgname: &str) -> Result<AurPreview> {
     })
 }
 
-fn parse_install_filename(pkgbuild: &str) -> Option<String> {
+fn validate_review_file(label: &str, content: String) -> Result<String> {
+    if content.len() > MAX_REVIEW_FILE_BYTES {
+        return Err(ArchBoatError::PackageCommand {
+            command: "fetch_aur_preview".to_string(),
+            message: format!(
+                "{label} exceeds {} bytes review limit ({} bytes); inspect manually instead of truncating",
+                MAX_REVIEW_FILE_BYTES,
+                content.len()
+            ),
+        });
+    }
+    Ok(content)
+}
+
+fn sanitize_install_candidate(raw: &str) -> Option<String> {
+    let clean = raw.trim().trim_matches(|c| c == '\'' || c == '"');
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains("..")
+        || clean.contains('$')
+        || clean.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn parse_srcinfo_install_filename(srcinfo: &str) -> Option<String> {
+    for line in srcinfo.lines() {
+        let Some((key, val)) = line.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim() == "install" {
+            if let Some(name) = sanitize_install_candidate(val) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn parse_install_filename(pkgbuild: &str, pkgname: &str) -> Option<String> {
     for line in pkgbuild.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("install=") {
@@ -703,17 +749,47 @@ fn parse_install_filename(pkgbuild: &str) -> Option<String> {
                 .next()
                 .unwrap_or("")
                 .trim()
-                .trim_matches(|c| c == '\'' || c == '"');
-            if !clean.is_empty() && !clean.contains('/') && !clean.contains("..") {
-                return Some(clean.to_string());
+                .trim_matches(|c| c == '\'' || c == '"')
+                .replace("${pkgname}", pkgname)
+                .replace("$pkgname", pkgname);
+            if let Some(valid) = sanitize_install_candidate(&clean) {
+                return Some(valid);
             }
         }
     }
     None
 }
 
+fn resolve_install_filename(srcinfo: &str, pkgbuild: &str, pkgname: &str) -> String {
+    parse_srcinfo_install_filename(srcinfo)
+        .or_else(|| parse_install_filename(pkgbuild, pkgname))
+        .unwrap_or_else(|| format!("{pkgname}.install"))
+}
+
+fn verify_reviewed_aur_files(
+    preview: &AurPreview,
+    current_pkgbuild: &str,
+    current_install: Option<&str>,
+) -> Result<()> {
+    if current_pkgbuild != preview.pkgbuild {
+        return Err(ArchBoatError::PackageCommand {
+            command: format!("aur {}", preview.pkgname),
+            message: "Cached PKGBUILD changed since review; re-preview before building".to_string(),
+        });
+    }
+    if current_install != preview.install_script.as_deref() {
+        return Err(ArchBoatError::PackageCommand {
+            command: format!("aur {}", preview.pkgname),
+            message: "Cached .install script changed since review; re-preview before building"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Build and install an explicitly reviewed AUR package (`makepkg -si`), after verifying no
-/// missing AUR-only dependencies remain (`4A`) and refreshing/upgrading official repos (`-Syu`).
+/// missing AUR-only dependencies remain (`4A`), checking the cached files still match the
+/// reviewed preview, and refreshing/upgrading official repos (`-Syu`).
 pub fn build_reviewed_aur(
     paths: &Paths,
     cfg: &Config,
@@ -734,6 +810,30 @@ pub fn build_reviewed_aur(
     check_free_disk_gate(&docker_root_dir(), EST_PACKAGE_OP_BYTES)?;
 
     let pkgdir = aur_cache_dir(&preview.pkgname);
+    let current_pkgbuild = validate_review_file(
+        "PKGBUILD",
+        docker_exec_capture(
+            &cfg.container_name,
+            &["cat".to_string(), format!("{pkgdir}/PKGBUILD")],
+        )?,
+    )?;
+    let current_srcinfo = docker_exec_capture(
+        &cfg.container_name,
+        &["cat".to_string(), format!("{pkgdir}/.SRCINFO")],
+    )
+    .unwrap_or_default();
+    let install_name = resolve_install_filename(&current_srcinfo, &current_pkgbuild, &preview.pkgname);
+    let install_path = format!("{pkgdir}/{install_name}");
+    let current_install =
+        match docker_exec_status_output(&cfg.container_name, &["test", "-f", &install_path]) {
+            Ok((0, _)) => Some(validate_review_file(
+                &install_name,
+                docker_exec_capture(&cfg.container_name, &["cat".to_string(), install_path])?,
+            )?),
+            _ => None,
+        };
+    verify_reviewed_aur_files(preview, &current_pkgbuild, current_install.as_deref())?;
+
     let (sync_cmd, makepkg_cmd) = build_aur_build_commands(approval, &pkgdir);
     docker_exec_inherit(&cfg.container_name, &sync_cmd)?;
     docker_exec_inherit(&cfg.container_name, &makepkg_cmd)?;
@@ -952,5 +1052,48 @@ multilib/lib32-mesa 24.3.1-1 [installed: 24.2.0-1]
 
         let normal_cfg = Config::default();
         assert!(ensure_packages_mutable(&normal_cfg).is_ok());
+    }
+
+    #[test]
+    fn test_aur_install_script_expansion_oversized_rejection_and_search_validation() {
+        assert_eq!(
+            parse_install_filename("pkgname=foo\ninstall=$pkgname.install\n", "foo").as_deref(),
+            Some("foo.install")
+        );
+        assert_eq!(
+            parse_install_filename("pkgname=bar\ninstall=\"${pkgname}.install\"\n", "bar").as_deref(),
+            Some("bar.install")
+        );
+        assert_eq!(
+            resolve_install_filename(
+                "pkgbase = baz\n\tinstall = custom.install\n",
+                "pkgname=baz\ninstall=$_other.install\n",
+                "baz"
+            ),
+            "custom.install"
+        );
+        assert_eq!(
+            resolve_install_filename("", "pkgname=evil\ninstall=../evil.install\n", "evil"),
+            "evil.install"
+        );
+
+        // Multi-byte UTF-8 crossing the 512 KiB boundary must reject cleanly without panicking.
+        let oversized = "🦀".repeat(MAX_REVIEW_FILE_BYTES / 4 + 10);
+        assert!(validate_review_file("foo.install", oversized).is_err());
+
+        let preview = AurPreview {
+            pkgname: "foo".into(),
+            pkgbuild: "pkgname=foo\n".into(),
+            install_script: Some("post_install() { :; }\n".into()),
+            dep_report: AurDepReport::default(),
+        };
+        assert!(verify_reviewed_aur_files(&preview, "pkgname=foo\n", Some("post_install() { :; }\n")).is_ok());
+        assert!(verify_reviewed_aur_files(&preview, "pkgname=foo\n# tampered\n", Some("post_install() { :; }\n")).is_err());
+        assert!(verify_reviewed_aur_files(&preview, "pkgname=foo\n", Some("evil")).is_err());
+
+        assert!(validate_aur_search_query("yay-bin").is_ok());
+        assert!(search_aur("../info?arg[]=foo").is_err());
+        assert!(search_aur("foo[1-9]").is_err());
+        assert!(search_aur("foo#bar").is_err());
     }
 }

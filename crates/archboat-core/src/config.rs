@@ -286,6 +286,12 @@ fn validate_container_target(target: &Path) -> Result<()> {
     if raw.chars().any(|c| c.is_control()) {
         return Err(invalid_folder(target, "container path contains control characters"));
     }
+    if raw.contains(':') {
+        return Err(invalid_folder(
+            target,
+            "container path cannot contain ':' (incompatible with Docker bind syntax)",
+        ));
+    }
     if !target.is_absolute()
         || target
             .components()
@@ -344,6 +350,12 @@ pub fn validate_shared_folder(
             "shared host path must be a directory",
         ));
     }
+    if canonical_host.to_string_lossy().contains(':') {
+        return Err(invalid_folder(
+            &folder.host_path,
+            "shared host path cannot contain ':' (incompatible with Docker bind syntax)",
+        ));
+    }
 
     let canonical_home =
         std::fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
@@ -384,10 +396,11 @@ pub fn validate_shared_folder(
             forbidden_sockets.push(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         }
     }
-    if forbidden_sockets
-        .iter()
-        .any(|sock| canonical_host == *sock || canonical_host.starts_with(sock))
-    {
+    if forbidden_sockets.iter().any(|sock| {
+        canonical_host == *sock
+            || canonical_host.starts_with(sock)
+            || sock.starts_with(&canonical_host)
+    }) {
         return Err(invalid_folder(
             &folder.host_path,
             "cannot share the Docker socket",
@@ -621,5 +634,60 @@ mod tests {
             assert!(validate_container_target(Path::new(path)).is_err(), "{path}");
         }
         assert!(validate_container_target(Path::new("/tmp/data")).is_ok());
+    }
+
+    #[test]
+    fn test_shared_folder_rejects_docker_socket_ancestor_and_colons() {
+        let tmp = tempdir().unwrap();
+        let home_dir = tmp.path().join("akash");
+        let docker_parent = home_dir.join(".docker");
+        let docker_run = docker_parent.join("run");
+        let fake_sock = docker_run.join("docker.sock");
+        let colon_dir = home_dir.join("work:1");
+        let safe_dir = home_dir.join("projects");
+        std::fs::create_dir_all(&docker_run).unwrap();
+        std::fs::write(&fake_sock, b"").unwrap();
+        std::fs::create_dir_all(&colon_dir).unwrap();
+        std::fs::create_dir_all(&safe_dir).unwrap();
+
+        for ancestor in [&docker_parent, &docker_run] {
+            let folder = SharedFolder {
+                host_path: ancestor.clone(),
+                container_path: PathBuf::from("/home/dev/shared"),
+                read_only: false,
+            };
+            assert!(
+                validate_shared_folder(&folder, &home_dir, Some(&fake_sock)).is_err(),
+                "expected ancestor dir {ancestor:?} containing docker socket to be rejected"
+            );
+        }
+
+        assert!(
+            validate_shared_folder(
+                &SharedFolder {
+                    host_path: colon_dir,
+                    container_path: PathBuf::from("/home/dev/work"),
+                    read_only: false,
+                },
+                &home_dir,
+                None,
+            )
+            .is_err(),
+            "host path containing ':' must be rejected"
+        );
+
+        assert!(
+            validate_shared_folder(
+                &SharedFolder {
+                    host_path: safe_dir,
+                    container_path: PathBuf::from("/home/dev/work:1"),
+                    read_only: false,
+                },
+                &home_dir,
+                None,
+            )
+            .is_err(),
+            "container path containing ':' must be rejected"
+        );
     }
 }
