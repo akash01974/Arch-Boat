@@ -18,7 +18,7 @@ if ! has_output HEADLESS-1; then
     ctl output create headless
     wait_output HEADLESS-1
 fi
-ctl eval "hl.monitor({output='HEADLESS-1',mode='${1}@60',position='0x0',scale=1}); hl.monitor({output='WAYLAND-1',disabled=true})"
+ctl eval "hl.monitor({output='HEADLESS-1',mode='${1}@60',position='0x0',scale=${2:-1}}); hl.monitor({output='WAYLAND-1',disabled=true})"
 # Wait for workspace migration before restoring the previous active workspace.
 i=0
 while has_output WAYLAND-1; do

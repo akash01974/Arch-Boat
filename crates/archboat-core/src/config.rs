@@ -80,6 +80,31 @@ pub struct ValidatedFolder {
     pub sensitive_warning: Option<String>,
 }
 
+fn default_scale_percent() -> u16 {
+    100
+}
+
+/// Clamp virtual desktop display scaling to a safe percentage range (`100..=250`).
+pub fn normalize_display_scale(percent: u16) -> u16 {
+    percent.clamp(100, 250)
+}
+
+/// Clamp GUI application scaling to a safe percentage range (`75..=250`).
+pub fn normalize_app_scale(percent: u16) -> u16 {
+    percent.clamp(75, 250)
+}
+
+/// Format a percentage (e.g. `125`) as a decimal scale factor (`"1.25"`, `"1.5"`, `"1"`).
+pub fn format_scale_factor(percent: u16) -> String {
+    if percent.is_multiple_of(100) {
+        format!("{}", percent / 100)
+    } else if percent.is_multiple_of(10) {
+        format!("{}.{}", percent / 100, (percent % 100) / 10)
+    } else {
+        format!("{}.{:02}", percent / 100, percent % 100)
+    }
+}
+
 /// Full desktop environment (XFCE4 + TigerVNC Xvnc) configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -90,6 +115,8 @@ pub struct DesktopConfig {
     pub custom_command: Vec<String>,
     pub enabled: bool,
     pub resolution: String,
+    #[serde(default = "default_scale_percent")]
+    pub scale_percent: u16,
     pub use_prime: bool,
 }
 
@@ -102,6 +129,7 @@ impl Default for DesktopConfig {
             custom_command: Vec::new(),
             enabled: false,
             resolution: "1280x800".to_string(),
+            scale_percent: default_scale_percent(),
             use_prime: false,
         }
     }
@@ -118,6 +146,8 @@ pub struct Config {
     pub shm_size: String,
     pub cpus: Option<f64>,
     pub autostart: bool,
+    #[serde(default = "default_scale_percent")]
+    pub app_scale_percent: u16,
     pub max_snapshots: usize,
     pub max_commit_layers: usize,
     pub shared_folders: Vec<SharedFolder>,
@@ -139,6 +169,7 @@ impl Default for Config {
             shm_size: "2g".to_string(),
             cpus: None,
             autostart: false,
+            app_scale_percent: default_scale_percent(),
             max_snapshots: 1,
             max_commit_layers: 8,
             shared_folders: Vec::new(),
@@ -409,7 +440,15 @@ mod tests {
         assert!(cfg.shared_folders.is_empty());
         assert!(!cfg.desktop.enabled);
         assert_eq!(cfg.desktop.resolution, "1280x800");
+        assert_eq!(cfg.desktop.scale_percent, 100);
+        assert_eq!(cfg.app_scale_percent, 100);
         assert!(!cfg.desktop.use_prime);
+        assert_eq!(format_scale_factor(100), "1");
+        assert_eq!(format_scale_factor(125), "1.25");
+        assert_eq!(format_scale_factor(150), "1.5");
+        assert_eq!(format_scale_factor(175), "1.75");
+        assert_eq!(format_scale_factor(200), "2");
+        assert_eq!(format_scale_factor(75), "0.75");
     }
 
     #[test]

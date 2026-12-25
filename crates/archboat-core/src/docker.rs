@@ -89,6 +89,7 @@ pub struct ExecSpec<'a> {
     pub interactive_tty: bool,
     pub detached: bool,
     pub prime: bool,
+    pub app_scale_percent: u16,
     pub session: &'a HostSession,
     pub has_xauth_file: bool,
     pub exec_user: Option<(u32, u32)>,
@@ -627,6 +628,14 @@ pub fn build_exec_args(spec: &ExecSpec<'_>) -> Result<Vec<String>> {
     if spec.session.pulse_socket_exists {
         args.push("-e".to_string());
         args.push("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native".to_string());
+    }
+
+    if spec.app_scale_percent != 0 && spec.app_scale_percent != 100 {
+        let factor = crate::config::format_scale_factor(crate::config::normalize_app_scale(spec.app_scale_percent));
+        for var in ["GDK_DPI_SCALE", "QT_SCALE_FACTOR", "ELM_SCALE"] {
+            args.push("-e".to_string());
+            args.push(format!("{var}={factor}"));
+        }
     }
 
     args.push(spec.container_name.to_string());
@@ -1343,6 +1352,7 @@ mod tests {
             interactive_tty: false,
             detached: false,
             prime: false,
+            app_scale_percent: 100,
             session: &sess,
             has_xauth_file: false,
             exec_user: None,
@@ -1351,6 +1361,7 @@ mod tests {
         .unwrap();
         let joined_no = no_xauth.join(" ");
         assert!(!joined_no.contains("XAUTHORITY="));
+        assert!(!joined_no.contains("QT_SCALE_FACTOR="));
         assert!(joined_no.contains("DISPLAY=:1"));
         assert!(joined_no.contains("PULSE_SERVER=unix:/tmp/runtime/pulse-dir/native"));
         assert!(!joined_no.contains("/usr/local/bin/prime"));
@@ -1361,6 +1372,7 @@ mod tests {
             interactive_tty: false,
             detached: false,
             prime: true,
+            app_scale_percent: 150,
             session: &sess,
             has_xauth_file: true,
             exec_user: Some((1000, 1000)),
@@ -1369,6 +1381,8 @@ mod tests {
         .unwrap();
         let joined_prime = with_prime.join(" ");
         assert!(joined_prime.contains("XAUTHORITY=/tmp/xauth/auth"));
+        assert!(joined_prime.contains("QT_SCALE_FACTOR=1.5"));
+        assert!(joined_prime.contains("GDK_DPI_SCALE=1.5"));
         assert!(joined_prime.contains("--user 1000:1000"));
         assert_eq!(
             &with_prime[with_prime.len() - 3..],
@@ -1440,6 +1454,7 @@ mod tests {
             interactive_tty: true,
             detached: false,
             prime: false,
+            app_scale_percent: 100,
             session: &sess,
             has_xauth_file: false,
             exec_user: None,

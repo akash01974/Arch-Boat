@@ -42,7 +42,7 @@ body {
 .layout.viewer { grid-template-columns: 68px minmax(0, 1fr); }
 .viewer .sidebar { padding: 16px 12px; }
 .viewer .brand { margin: 0 auto 16px; }
-.viewer .brand h1, .viewer .nav-btn span { display: none; }
+.viewer .brand-meta, .viewer .nav-btn span, .viewer .sidebar-footer { display: none; }
 .viewer button.nav-btn { justify-content: center; }
 .layout.fullscreen-host {
   grid-template-columns: 1fr;
@@ -73,7 +73,13 @@ body {
   gap: 4px;
   overflow: auto;
 }
-.brand { display: flex; align-items: center; gap: 8px; margin: 0 8px 24px; }
+.brand { display: flex; align-items: center; gap: 10px; margin: 0 6px 22px; }
+.brand-meta { display: flex; flex-direction: column; min-width: 0; }
+.brand-status { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--border); flex: none; }
+.status-dot.live { background: #56d364; }
+.status-dot.stopped { background: #e3b341; }
+.sidebar-footer { margin-top: 10px; padding: 8px 10px 0; font-size: 11px; color: var(--muted); opacity: 0.72; }
 h1, h2, h3, strong { font-weight: 600; }
 h1 { font-size: 20px; margin: 0; }
 h2 { font-size: 24px; margin: 0; letter-spacing: -.02em; }
@@ -110,7 +116,7 @@ button svg { flex-shrink: 0; }
   .layout { grid-template-columns: 68px minmax(0, 1fr); }
   .sidebar { padding: 16px 12px; }
   .brand { margin: 0 auto 16px; }
-  .brand h1, .nav-btn span { display: none; }
+  .brand-meta, .nav-btn span, .sidebar-footer { display: none; }
   button.nav-btn { justify-content: center; }
   .main { padding: 20px; }
 }

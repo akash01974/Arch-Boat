@@ -399,6 +399,11 @@ pub fn build_find_wayland_socket_cmd() -> Vec<String> {
 }
 
 pub fn build_sway_output_cmd(width: u32, height: u32) -> Vec<String> {
+    build_sway_output_cmd_with_scale(width, height, 100)
+}
+
+pub fn build_sway_output_cmd_with_scale(width: u32, height: u32, scale_percent: u16) -> Vec<String> {
+    let scale = crate::config::format_scale_factor(crate::config::normalize_display_scale(scale_percent));
     vec![
         "sh".to_string(),
         "-ec".to_string(),
@@ -409,16 +414,24 @@ pub fn build_sway_output_cmd(width: u32, height: u32) -> Vec<String> {
         "HEADLESS-1".to_string(),
         "resolution".to_string(),
         format!("{width}x{height}"),
+        "scale".to_string(),
+        scale,
     ]
 }
 
 pub fn build_hyprland_monitor_cmd(width: u32, height: u32) -> Vec<String> {
+    build_hyprland_monitor_cmd_with_scale(width, height, 100)
+}
+
+pub fn build_hyprland_monitor_cmd_with_scale(width: u32, height: u32, scale_percent: u16) -> Vec<String> {
+    let scale = crate::config::format_scale_factor(crate::config::normalize_display_scale(scale_percent));
     vec![
         "sh".into(),
         "-c".into(),
         include_str!("hyprland-output.sh").into(),
         "archboat".into(),
         format!("{width}x{height}"),
+        scale,
     ]
 }
 
@@ -924,15 +937,29 @@ fn apply_wallpaper(cfg: &Config, wm: &str, uid: u32, gid: u32, socket: Option<&s
 }
 
 fn x11_launch_command(cfg: &Config, wm: &str) -> Result<Vec<String>> {
-    match wm {
-        DESKTOP_WM_XFCE4 => Ok(build_xfce_launch_cmd()),
+    let base = match wm {
+        DESKTOP_WM_XFCE4 => build_xfce_launch_cmd(),
         DESKTOP_WM_CUSTOM => {
             let mut cmd = vec!["env".into(), "ARCHBOAT_CUSTOM_DESKTOP=1".into()];
             cmd.extend(build_custom_launch_cmd(cfg)?);
-            Ok(cmd)
+            cmd
         }
-        _ => Ok(build_x11_wm_launch_cmd(wm)),
+        _ => build_x11_wm_launch_cmd(wm),
+    };
+    let scale_pct = crate::config::normalize_display_scale(cfg.desktop.scale_percent);
+    if scale_pct == 100 {
+        return Ok(base);
     }
+    let factor = crate::config::format_scale_factor(scale_pct);
+    let dpi = (96u32 * u32::from(scale_pct) + 50) / 100;
+    let mut cmd = vec![
+        "env".into(),
+        format!("GDK_DPI_SCALE={factor}"),
+        format!("QT_SCALE_FACTOR={factor}"),
+        format!("ARCHBOAT_XFT_DPI={dpi}"),
+    ];
+    cmd.extend(base);
+    Ok(cmd)
 }
 
 fn start_x11_desktop(cfg: &Config, wm: &str, uid: u32, gid: u32, w: u32, h: u32) -> Result<()> {
@@ -959,9 +986,9 @@ fn start_wayland_desktop(cfg: &Config, wm: &str, uid: u32, gid: u32, w: u32, h: 
     run(true, None, &comp)?;
     let display = wait_for_wayland_socket(&cfg.container_name, uid, gid, Duration::from_secs(10))?;
     let output = if wm == DESKTOP_WM_HYPRLAND {
-        build_hyprland_monitor_cmd(w, h)
+        build_hyprland_monitor_cmd_with_scale(w, h, cfg.desktop.scale_percent)
     } else {
-        build_sway_output_cmd(w, h)
+        build_sway_output_cmd_with_scale(w, h, cfg.desktop.scale_percent)
     };
     run(false, Some(&display), &output)?;
     apply_wallpaper(cfg, wm, uid, gid, Some(&display));
@@ -1108,9 +1135,9 @@ pub fn set_desktop_resolution(paths: &Paths, cfg: &mut Config, res: &str) -> Res
         let args = if is_wayland_wm(wm) {
             let display = wait_for_wayland_socket(&cfg.container_name, uid, gid, Duration::from_secs(2))?;
             let cmd = if wm == DESKTOP_WM_HYPRLAND {
-                build_hyprland_monitor_cmd(w, h)
+                build_hyprland_monitor_cmd_with_scale(w, h, cfg.desktop.scale_percent)
             } else {
-                build_sway_output_cmd(w, h)
+                build_sway_output_cmd_with_scale(w, h, cfg.desktop.scale_percent)
             };
             build_wayland_exec_args(&cfg.container_name, uid, gid, false, Some(&display), &cmd)
         } else {
@@ -1131,6 +1158,37 @@ pub fn set_desktop_resolution(paths: &Paths, cfg: &mut Config, res: &str) -> Res
     Ok(())
 }
 
+/// Update virtual desktop display scaling (100..=250%). Applies live on running
+/// Wayland compositors (Hyprland/Sway); X11 sessions pick it up on next restart.
+pub fn set_desktop_scale(paths: &Paths, cfg: &mut Config, scale_percent: u16) -> Result<u16> {
+    let normalized = crate::config::normalize_display_scale(scale_percent);
+    let status = desktop_runtime(paths, cfg)?;
+    if status.running {
+        if let Some(wm) = status.active_wm.as_deref().filter(|w| is_wayland_wm(w)) {
+            let res = if !status.resolution.is_empty() {
+                status.resolution.as_str()
+            } else {
+                cfg.desktop.resolution.as_str()
+            };
+            if let Ok((w, h)) = validate_resolution(res) {
+                let (uid, gid) = current_uid_gid();
+                let display = wait_for_wayland_socket(&cfg.container_name, uid, gid, Duration::from_secs(2))?;
+                let cmd = if wm == DESKTOP_WM_HYPRLAND {
+                    build_hyprland_monitor_cmd_with_scale(w, h, normalized)
+                } else {
+                    build_sway_output_cmd_with_scale(w, h, normalized)
+                };
+                let args = build_wayland_exec_args(&cfg.container_name, uid, gid, false, Some(&display), &cmd);
+                DockerCli::run_capture(&args)?;
+            }
+        }
+    }
+    cfg.desktop.scale_percent = normalized;
+    cfg.save(&paths.config_file)?;
+    let _ = append_log(&paths.logs_dir, "INFO", &format!("Updated desktop display scaling to {normalized}%"));
+    Ok(normalized)
+}
+
 /// PRIME is an application preference. Applying it to dbus-run-session would
 /// force the entire desktop (including GTK and the window manager) onto NVIDIA.
 fn desktop_app_command(cfg: &Config, command: &[String], prime: Option<bool>) -> Result<Vec<String>> {
@@ -1138,6 +1196,16 @@ fn desktop_app_command(cfg: &Config, command: &[String], prime: Option<bool>) ->
         return Err(ArchBoatError::Environment("Expected an executable and its arguments.".into()));
     }
     let mut cmd = Vec::new();
+    let app_scale = crate::config::normalize_app_scale(cfg.app_scale_percent);
+    if app_scale != 100 {
+        let factor = crate::config::format_scale_factor(app_scale);
+        cmd.extend([
+            "env".into(),
+            format!("GDK_DPI_SCALE={factor}"),
+            format!("QT_SCALE_FACTOR={factor}"),
+            format!("ELM_SCALE={factor}"),
+        ]);
+    }
     if prime.unwrap_or(cfg.desktop.use_prime) {
         if cfg.mode == crate::security::OperatingMode::Isolated
             || (cfg.mode.is_sandbox() && !cfg.sandbox.allow_gpu)
@@ -1424,9 +1492,33 @@ OpenGL core profile version string: 4.6
     #[test]
     fn hyprland_uses_headless_output_for_start_and_resize() {
         let cmd = build_hyprland_monitor_cmd(1920, 1080);
-        assert_eq!(cmd.last().unwrap(), "1920x1080");
+        assert_eq!(&cmd[cmd.len() - 2..], ["1920x1080", "1"]);
         assert!(cmd[2].contains("output create headless"));
         assert!(cmd[2].contains("WAYLAND-1',disabled=true"));
+
+        let scaled = build_hyprland_monitor_cmd_with_scale(2560, 1440, 150);
+        assert_eq!(&scaled[scaled.len() - 2..], ["2560x1440", "1.5"]);
+
+        let sway = build_sway_output_cmd_with_scale(1920, 1080, 125);
+        assert_eq!(&sway[sway.len() - 4..], ["resolution", "1920x1080", "scale", "1.25"]);
+    }
+
+    #[test]
+    fn x11_and_desktop_app_scaling_injects_expected_env_vars() {
+        let mut cfg = Config::default();
+        cfg.desktop.scale_percent = 125;
+        cfg.app_scale_percent = 150;
+        let x11 = x11_launch_command(&cfg, DESKTOP_WM_XFCE4).unwrap();
+        let joined_x11 = x11.join(" ");
+        assert!(joined_x11.contains("GDK_DPI_SCALE=1.25"));
+        assert!(joined_x11.contains("QT_SCALE_FACTOR=1.25"));
+        assert!(joined_x11.contains("ARCHBOAT_XFT_DPI=120"));
+
+        let app = desktop_app_command(&cfg, &["foot".into()], Some(false)).unwrap();
+        let joined_app = app.join(" ");
+        assert!(joined_app.contains("GDK_DPI_SCALE=1.5"));
+        assert!(joined_app.contains("QT_SCALE_FACTOR=1.5"));
+        assert!(joined_app.contains("ELM_SCALE=1.5"));
     }
 
     #[test]

@@ -208,6 +208,8 @@ pub async fn apply_config_and_recreate(
         next.container_name = old.container_name.clone();
         next.image_name = old.image_name.clone();
         next.home_volume = old.home_volume.clone();
+        next.app_scale_percent = archboat_core::config::normalize_app_scale(next.app_scale_percent);
+        next.desktop.scale_percent = archboat_core::config::normalize_display_scale(next.desktop.scale_percent);
         next.save(&paths.config_file).map_err(|e| e.to_string())?;
 
         // Apply by restarting/reconciling (preserves rootfs via snapshot+rollback), not reset-to-base.
@@ -503,10 +505,76 @@ pub async fn get_config() -> Result<Config, String> {
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Serialize)]
+pub struct HostResources {
+    pub total_ram_gb: u32,
+    pub cpu_cores: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuickFolder {
+    pub label: String,
+    pub host_path: String,
+    pub container_path: String,
+    pub exists: bool,
+}
+
 #[tauri::command]
-pub async fn save_config(cfg: Config) -> Result<(), String> {
+pub async fn get_host_resources() -> Result<HostResources, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cpu_cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4);
+        let total_ram_gb = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|content| {
+                content.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemTotal:")?;
+                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                    Some(((kb as f64) / (1024.0 * 1024.0)).ceil().max(1.0) as u32)
+                })
+            })
+            .unwrap_or(16);
+        Ok(HostResources {
+            total_ram_gb,
+            cpu_cores,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn list_quick_folders() -> Result<Vec<QuickFolder>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME is not set".to_string())?;
+        let presets = ["Downloads", "Documents", "Projects", "Pictures"];
+        let mut items = Vec::with_capacity(presets.len());
+        for name in presets {
+            let host = home.join(name);
+            let resolved = std::fs::canonicalize(&host).unwrap_or_else(|_| host.clone());
+            items.push(QuickFolder {
+                label: name.to_string(),
+                host_path: resolved.to_string_lossy().to_string(),
+                container_path: format!("/home/dev/{name}"),
+                exists: host.is_dir(),
+            });
+        }
+        Ok(items)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_config(mut cfg: Config) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (paths, old) = load_paths_and_cfg()?;
+        cfg.app_scale_percent = archboat_core::config::normalize_app_scale(cfg.app_scale_percent);
+        cfg.desktop.scale_percent = archboat_core::config::normalize_display_scale(cfg.desktop.scale_percent);
         if cfg.desktop != old.desktop {
             desktop_session::check_desktop_switch(&old, &cfg).map_err(|e| e.to_string())?;
         }
@@ -684,6 +752,17 @@ pub async fn desktop_set_resolution(resolution: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (paths, mut cfg) = load_paths_and_cfg()?;
         desktop_session::set_desktop_resolution(&paths, &mut cfg, &resolution)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn desktop_set_scale(scale_percent: u16) -> Result<u16, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (paths, mut cfg) = load_paths_and_cfg()?;
+        desktop_session::set_desktop_scale(&paths, &mut cfg, scale_percent)
             .map_err(|e| e.to_string())
     })
     .await

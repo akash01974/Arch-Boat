@@ -1,10 +1,50 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Folder, Plus, RotateCcw, Save, Trash, X } from '@lucide/svelte';
-  import { api, type Config, type LifecycleStatus } from '../lib/api';
+  import {
+    AppWindow,
+    ChevronRight,
+    Cpu,
+    Folder,
+    FolderOpen,
+    HardDrive,
+    MemoryStick,
+    Minus,
+    Monitor,
+    Plus,
+    Power,
+    RotateCcw,
+    Save,
+    Scaling,
+    Settings,
+    Shield,
+    Trash,
+    X,
+  } from '@lucide/svelte';
+  import {
+    api,
+    type Config,
+    type HostResources,
+    type LifecycleStatus,
+    type QuickFolder,
+  } from '../lib/api';
+
+  const DISPLAY_SCALES = [100, 125, 150, 175, 200] as const;
+  const RESOLUTIONS = [
+    '1280x720',
+    '1280x800',
+    '1366x768',
+    '1600x900',
+    '1920x1080',
+    '1920x1200',
+    '2560x1440',
+    '2560x1600',
+    '3840x2160',
+  ] as const;
 
   let cfg = $state<Config | null>(null);
   let status = $state<LifecycleStatus | null>(null);
+  let host = $state<HostResources>({ total_ram_gb: 16, cpu_cores: 8 });
+  let quickFolders = $state<QuickFolder[]>([]);
   let hostPath = $state('');
   let containerPath = $state('');
   let readOnly = $state(false);
@@ -18,12 +58,130 @@
   let sensitiveWarnings = $state<string[]>([]);
   let dialogEl = $state<HTMLDivElement>();
 
+  function parseGigabytes(raw: string): number | null {
+    const m = raw.trim().match(/^(\d+(?:\.\d+)?)\s*[gG][bB]?$/);
+    return m ? Number(m[1]) : null;
+  }
+
+  function formatGigabytes(gb: number): string {
+    const rounded = Math.round(gb * 2) / 2;
+    return `${rounded}g`;
+  }
+
+  const activeMemoryStr = $derived(
+    cfg ? (cfg.mode === 'normal' ? cfg.memory_limit : cfg.sandbox.memory_limit) : '10g',
+  );
+  const activeMemoryGb = $derived(parseGigabytes(activeMemoryStr));
+  const shmGb = $derived(cfg ? parseGigabytes(cfg.shm_size) : 2);
+  const activeCpus = $derived(
+    cfg ? (cfg.mode === 'normal' ? cfg.cpus : cfg.sandbox.cpus) : null,
+  );
+
+  function setMemoryGb(value: string) {
+    if (!cfg) return;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const clamped = Math.min(Math.max(n, 1), Math.max(host.total_ram_gb, 64));
+    const formatted = formatGigabytes(clamped);
+    if (cfg.mode === 'normal') {
+      cfg.memory_limit = formatted;
+    } else {
+      cfg.sandbox.memory_limit = formatted;
+    }
+  }
+
+  function setShmGb(value: string) {
+    if (!cfg) return;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return;
+    cfg.shm_size = formatGigabytes(Math.min(Math.max(n, 0.5), 16));
+  }
+
+  function setCpuCores(value: string) {
+    if (!cfg) return;
+    const target = cfg.mode === 'normal' ? cfg : cfg.sandbox;
+    if (value.trim() === '') {
+      target.cpus = null;
+      return;
+    }
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return;
+    target.cpus = Math.min(Math.max(n, 0.5), Math.max(host.cpu_cores, 64));
+  }
+
+  function stepAppScale(delta: number) {
+    if (!cfg) return;
+    const current = cfg.app_scale_percent || 100;
+    cfg.app_scale_percent = Math.min(250, Math.max(75, current + delta));
+  }
+
+  function setAppScale(value: string) {
+    if (!cfg) return;
+    const n = Math.round(Number(value));
+    if (!Number.isFinite(n)) return;
+    cfg.app_scale_percent = Math.min(250, Math.max(75, n));
+  }
+
+  async function onDisplayScaleChange(next: number) {
+    if (!cfg) return;
+    error = '';
+    message = '';
+    try {
+      const applied = await api.desktopSetScale(next);
+      cfg.desktop.scale_percent = applied;
+      message = `Display scaling set to ${applied}%.`;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function onResolutionChange(next: string) {
+    if (!cfg || !next) return;
+    error = '';
+    message = '';
+    try {
+      await api.desktopSetResolution(next);
+      cfg.desktop.resolution = next;
+      message = `Desktop resolution set to ${next}.`;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  function isQuickFolderEnabled(qf: QuickFolder): boolean {
+    if (!cfg) return false;
+    return cfg.shared_folders.some(
+      (f) => f.host_path === qf.host_path || f.container_path === qf.container_path,
+    );
+  }
+
+  function toggleQuickFolder(qf: QuickFolder) {
+    if (!cfg || cfg.mode !== 'normal') return;
+    if (isQuickFolderEnabled(qf)) {
+      cfg.shared_folders = cfg.shared_folders.filter(
+        (f) => f.host_path !== qf.host_path && f.container_path !== qf.container_path,
+      );
+    } else {
+      cfg.shared_folders = [
+        ...cfg.shared_folders,
+        { host_path: qf.host_path, container_path: qf.container_path, read_only: false },
+      ];
+    }
+  }
+
   async function load() {
     error = '';
     try {
-      const [c, s] = await Promise.all([api.getConfig(), api.getStatus()]);
+      const [c, s, h, qf] = await Promise.all([
+        api.getConfig(),
+        api.getStatus(),
+        api.getHostResources().catch(() => ({ total_ram_gb: 16, cpu_cores: 8 })),
+        api.listQuickFolders().catch(() => [] as QuickFolder[]),
+      ]);
       cfg = c;
       status = s;
+      host = h;
+      quickFolders = qf;
     } catch (e) {
       error = String(e);
     }
@@ -150,9 +308,13 @@
 
 <div class="page-head">
   <div class="between">
-    <div class="title-group">
-      <h2>Settings</h2>
-      {#if cfg}<span class="muted count">{cfg.mode} mode</span>{/if}
+    <div class="breadcrumb">
+      <span class="crumb-root">ArchBoat</span>
+      <ChevronRight size={16} class="crumb-sep" aria-hidden="true" />
+      <Settings size={18} class="crumb-icon" aria-hidden="true" />
+      <h2>Configuration</h2>
+      {#if cfg}<span class="badge">{cfg.mode}</span>{/if}
+      {#if status?.needs_reconciliation}<span class="badge warn">recreate pending</span>{/if}
     </div>
     <div class="row toolbar">
       <button onclick={saveOnly} disabled={!cfg || saving || applying} aria-busy={saving}>
@@ -165,11 +327,6 @@
   </div>
 </div>
 
-<div class="notice">
-  <strong>Security Notice:</strong> ArchBoat is not a security sandbox; membership in the host
-  <code>docker</code> group is equivalent to <code>root</code> on the host.
-</div>
-
 {#if error && !showApply}
   <div class="error-banner" role="alert">{error}</div>
 {/if}
@@ -178,138 +335,349 @@
 {/if}
 
 {#if cfg}
-  <section class="section" aria-labelledby="resources-heading">
-    <div class="section-head">
-      <h3 id="resources-heading">Resources</h3>
-    </div>
-    <div class="rows">
-      <label class="row-item" for="memory-limit">
-        <span class="row-text">
-          <strong>Memory Limit</strong>
-          <span class="muted">{cfg.mode === 'normal' ? 'Total container memory' : 'Sandbox memory ceiling'}</span>
-        </span>
-        <span class="row-control">
-          {#if cfg.mode !== 'normal'}
-            <input id="memory-limit" bind:value={cfg.sandbox.memory_limit} />
+  <section class="cfg-section" aria-labelledby="container-heading">
+    <h3 id="container-heading" class="section-label">Container</h3>
+    <div class="cfg-stack">
+      <div class="cfg-row">
+        <div class="cfg-lead">
+          <MemoryStick size={20} class="cfg-icon" aria-hidden="true" />
+          <div class="cfg-copy">
+            <label for="memory-limit">RAM Allocation</label>
+            <span class="muted">
+              {cfg.mode === 'normal' ? 'Memory allocated to the Arch Linux container' : 'Sandbox memory ceiling'} · Host: {host.total_ram_gb} GB
+            </span>
+          </div>
+        </div>
+        <div class="cfg-control">
+          {#if activeMemoryGb !== null}
+            <div class="unit-field">
+              <input
+                id="memory-limit"
+                type="number"
+                class="unit-input"
+                min="1"
+                max={Math.max(host.total_ram_gb, 64)}
+                step="1"
+                value={activeMemoryGb}
+                onchange={(e) => setMemoryGb(e.currentTarget.value)}
+              />
+              <span class="unit-label">GB</span>
+            </div>
+          {:else if cfg.mode !== 'normal'}
+            <input id="memory-limit" class="unit-input wide" bind:value={cfg.sandbox.memory_limit} />
           {:else}
-            <input id="memory-limit" bind:value={cfg.memory_limit} placeholder="e.g. 10g" />
+            <input id="memory-limit" class="unit-input wide" bind:value={cfg.memory_limit} placeholder="e.g. 10g" />
           {/if}
-        </span>
-      </label>
+        </div>
+      </div>
 
-      <label class="row-item" for="cpu-limit">
-        <span class="row-text">
-          <strong>CPU Limit</strong>
-          <span class="muted">Cores; empty uses the host</span>
-        </span>
-        <span class="row-control">
-          <input type="number" id="cpu-limit" min="0.5" max="64" step="0.5" value={(cfg.mode === 'normal' ? cfg.cpus : cfg.sandbox.cpus) ?? ''} oninput={(e) => { const v = e.currentTarget.value; const target = cfg!.mode === 'normal' ? cfg! : cfg!.sandbox; target.cpus = v === '' ? null : Number(v); }} />
-        </span>
-      </label>
+      <div class="cfg-row">
+        <div class="cfg-lead">
+          <Cpu size={20} class="cfg-icon" aria-hidden="true" />
+          <div class="cfg-copy">
+            <label for="cpu-limit">CPU Cores</label>
+            <span class="muted">
+              How many CPU cores are allocated to the container (empty = all {host.cpu_cores} host threads)
+            </span>
+          </div>
+        </div>
+        <div class="cfg-control">
+          <div class="unit-field">
+            <input
+              id="cpu-limit"
+              type="number"
+              class="unit-input"
+              min="0.5"
+              max={Math.max(host.cpu_cores, 64)}
+              step="0.5"
+              placeholder="Auto"
+              value={activeCpus ?? ''}
+              oninput={(e) => setCpuCores(e.currentTarget.value)}
+            />
+            <span class="unit-label">Cores</span>
+          </div>
+        </div>
+      </div>
 
-      <label class="row-item" for="shm-size">
-        <span class="row-text">
-          <strong>SHM Size</strong>
-          <span class="muted">Shared memory for GUI apps</span>
-        </span>
-        <span class="row-control">
-          <input id="shm-size" bind:value={cfg.shm_size} />
-        </span>
-      </label>
+      <div class="cfg-row">
+        <div class="cfg-lead">
+          <HardDrive size={20} class="cfg-icon" aria-hidden="true" />
+          <div class="cfg-copy">
+            <label for="shm-size">Shared Memory (SHM)</label>
+            <span class="muted">Size of <code>/dev/shm</code> used by browsers, Wayland, and desktop apps</span>
+          </div>
+        </div>
+        <div class="cfg-control">
+          {#if shmGb !== null}
+            <div class="unit-field">
+              <input
+                id="shm-size"
+                type="number"
+                class="unit-input"
+                min="0.5"
+                max="16"
+                step="0.5"
+                value={shmGb}
+                onchange={(e) => setShmGb(e.currentTarget.value)}
+              />
+              <span class="unit-label">GB</span>
+            </div>
+          {:else}
+            <input id="shm-size" class="unit-input wide" bind:value={cfg.shm_size} />
+          {/if}
+        </div>
+      </div>
 
-      <label class="row-item" for="max-snapshots">
-        <span class="row-text">
-          <strong>Max Snapshots</strong>
-          <span class="muted">0 to 8 retained rootfs snapshots</span>
-        </span>
-        <span class="row-control">
-          <input type="number" id="max-snapshots" min="0" max="8" bind:value={cfg.max_snapshots} />
-        </span>
-      </label>
+      <div class="cfg-row">
+        <div class="cfg-lead">
+          <Power size={20} class="cfg-icon" aria-hidden="true" />
+          <div class="cfg-copy">
+            <strong>Auto Start Container</strong>
+            <span class="muted">Automatically start ArchBoat on login via <code>systemd --user</code></span>
+          </div>
+        </div>
+        <div class="cfg-control">
+          <button
+            type="button"
+            class="switch"
+            class:on={cfg.autostart}
+            role="switch"
+            aria-checked={cfg.autostart}
+            aria-label="Auto Start Container"
+            onclick={toggleAutostart}
+          >
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+      </div>
 
-      <label class="row-item" for="operating-mode">
-        <span class="row-text">
-          <strong>Operating Mode</strong>
-          <span class="muted">Normal keeps host access; hardened locks down</span>
-        </span>
-        <span class="row-control">
-          <select id="operating-mode" bind:value={cfg.mode} onchange={(e) => onModeChange(e.currentTarget.value as Config['mode'])}>
+      <div class="cfg-row">
+        <div class="cfg-lead">
+          <Shield size={20} class="cfg-icon" aria-hidden="true" />
+          <div class="cfg-copy">
+            <label for="operating-mode">Operating Mode</label>
+            <span class="muted">
+              Normal integrates with host display &amp; folders; Isolated and Hardened restrict access
+            </span>
+          </div>
+        </div>
+        <div class="cfg-control">
+          <select
+            id="operating-mode"
+            class="cfg-select"
+            bind:value={cfg.mode}
+            onchange={(e) => onModeChange(e.currentTarget.value as Config['mode'])}
+          >
             <option value="normal">Normal</option>
-            <option value="isolated">Isolated (writable, proxy-only)</option>
+            <option value="isolated">Isolated (proxy-only)</option>
             <option value="hardened">Hardened (locked down)</option>
           </select>
-        </span>
-      </label>
+        </div>
+      </div>
 
-      <div class="row-item">
-        <span class="row-text">
-          <strong>Current runtime</strong>
-          <span class="muted">Live container state</span>
-        </span>
-        <span class="row-control">
-          <span class="badge" class:pass={status?.container_running} class:warn={status?.container_exists && !status?.container_running}>{status?.container_status ?? 'unknown'}</span>
-          {#if status?.needs_reconciliation}
-            <span class="badge warn">config drift</span>
-          {/if}
-        </span>
+      <div class="cfg-row">
+        <div class="cfg-lead">
+          <RotateCcw size={20} class="cfg-icon" aria-hidden="true" />
+          <div class="cfg-copy">
+            <label for="max-snapshots">Rollback Snapshots</label>
+            <span class="muted">
+              Retained rootfs snapshots (0–8) · Runtime:
+              <span class="runtime-inline" class:live={status?.container_running}>{status?.container_status ?? 'unknown'}</span>
+            </span>
+          </div>
+        </div>
+        <div class="cfg-control">
+          <div class="unit-field">
+            <input
+              id="max-snapshots"
+              type="number"
+              class="unit-input"
+              min="0"
+              max="8"
+              bind:value={cfg.max_snapshots}
+            />
+            <span class="unit-label">Max</span>
+          </div>
+        </div>
       </div>
     </div>
   </section>
 
-  <section class="section" aria-labelledby="integration-heading">
-    <div class="section-head">
-      <h3 id="integration-heading">System Integration</h3>
-    </div>
-    <div class="rows">
-      <div class="row-item">
-        <span class="row-text">
-          <strong>Autostart</strong>
-          <span class="muted">systemd --user unit; waits for the graphical session and live sockets</span>
-        </span>
-        <span class="row-control">
-          <button aria-pressed={cfg.autostart} onclick={toggleAutostart}>
-            {cfg.autostart ? 'Disable Autostart' : 'Enable Autostart'}
-          </button>
-        </span>
+  <section class="cfg-section" aria-labelledby="display-heading">
+    <h3 id="display-heading" class="section-label">Display &amp; Scaling</h3>
+    <div class="cfg-stack">
+      <div class="cfg-row">
+        <div class="cfg-lead">
+          <Scaling size={20} class="cfg-icon" aria-hidden="true" />
+          <div class="cfg-copy">
+            <label for="display-scale">Display Scaling</label>
+            <span class="muted">
+              Controls virtual desktop UI scaling (applies live on Hyprland/Sway; on restart for X11)
+            </span>
+          </div>
+        </div>
+        <div class="cfg-control">
+          <select
+            id="display-scale"
+            class="cfg-select compact"
+            value={cfg.desktop.scale_percent}
+            onchange={(e) => void onDisplayScaleChange(Number(e.currentTarget.value))}
+          >
+            {#if !DISPLAY_SCALES.includes(cfg.desktop.scale_percent as (typeof DISPLAY_SCALES)[number])}
+              <option value={cfg.desktop.scale_percent}>{cfg.desktop.scale_percent}%</option>
+            {/if}
+            {#each DISPLAY_SCALES as pct}
+              <option value={pct}>{pct}%</option>
+            {/each}
+          </select>
+        </div>
       </div>
-    </div>
-  </section>
 
-  <section class="section" aria-labelledby="folders-heading">
-    <div class="section-head">
-      <h3 id="folders-heading">Shared Folders</h3>
-      {#if cfg.mode !== 'normal'}
-        <span class="muted count">Mounted in Normal mode only</span>
-      {/if}
-    </div>
-    <div class="card folder-card">
-      <div class="folder-form">
-        <input id="host-path" bind:value={hostPath} placeholder="Host path (e.g. /home/user/Projects)" aria-label="Host path" />
-        <input id="container-path" bind:value={containerPath} placeholder="Container path (e.g. /home/dev/Projects)" aria-label="Container path" />
-        <label class="check-label" for="read-only">
-          <input type="checkbox" id="read-only" bind:checked={readOnly} /> Read-only
-        </label>
-        <button class="primary" onclick={addFolder} disabled={!hostPath.trim() || !containerPath.trim()}>
-          <Plus size={15} aria-hidden="true" /> Add
-        </button>
-      </div>
-      <div class="folder-list">
-        {#each cfg.shared_folders as f, i}
-          <div class="folder-row">
-            <span class="mono folder-path">{f.host_path} &rarr; {f.container_path} <span class="muted">({f.read_only ? 'ro' : 'rw'})</span></span>
-            <button class="danger" aria-label={`Remove shared folder ${f.host_path}`} onclick={() => removeFolder(i)}>
-              <Trash size={14} aria-hidden="true" /> Remove
+      <div class="cfg-row">
+        <div class="cfg-lead">
+          <AppWindow size={20} class="cfg-icon" aria-hidden="true" />
+          <div class="cfg-copy">
+            <label for="app-scale">Application Scaling</label>
+            <span class="muted">
+              Controls scaling for launched GTK, Qt, and exported container apps (<code>75%</code>–<code>250%</code>)
+            </span>
+          </div>
+        </div>
+        <div class="cfg-control">
+          <div class="stepper">
+            <button
+              type="button"
+              class="step-btn"
+              aria-label="Decrease application scaling"
+              disabled={cfg.app_scale_percent <= 75}
+              onclick={() => stepAppScale(-10)}
+            >
+              <Minus size={14} aria-hidden="true" />
+            </button>
+            <input
+              id="app-scale"
+              type="number"
+              class="step-input"
+              min="75"
+              max="250"
+              step="5"
+              value={cfg.app_scale_percent}
+              onchange={(e) => setAppScale(e.currentTarget.value)}
+            />
+            <button
+              type="button"
+              class="step-btn"
+              aria-label="Increase application scaling"
+              disabled={cfg.app_scale_percent >= 250}
+              onclick={() => stepAppScale(10)}
+            >
+              <Plus size={14} aria-hidden="true" />
             </button>
           </div>
-        {/each}
-        {#if cfg.shared_folders.length === 0}
-          <div class="muted empty">
-            <Folder size={14} aria-hidden="true" /> No shared folders configured.
+        </div>
+      </div>
+
+      <div class="cfg-row">
+        <div class="cfg-lead">
+          <Monitor size={20} class="cfg-icon" aria-hidden="true" />
+          <div class="cfg-copy">
+            <label for="desktop-res">Desktop Resolution</label>
+            <span class="muted">Default virtual display framebuffer size for the private desktop</span>
           </div>
-        {/if}
+        </div>
+        <div class="cfg-control">
+          <select
+            id="desktop-res"
+            class="cfg-select compact"
+            value={cfg.desktop.resolution}
+            onchange={(e) => void onResolutionChange(e.currentTarget.value)}
+          >
+            {#if !RESOLUTIONS.includes(cfg.desktop.resolution as (typeof RESOLUTIONS)[number])}
+              <option value={cfg.desktop.resolution}>{cfg.desktop.resolution.replace('x', '×')}</option>
+            {/if}
+            {#each RESOLUTIONS as res}
+              <option value={res}>{res.replace('x', '×')}</option>
+            {/each}
+          </select>
+        </div>
       </div>
     </div>
   </section>
+
+  <section class="cfg-section" aria-labelledby="folders-heading">
+    <div class="section-head-row">
+      <h3 id="folders-heading" class="section-label">Shared Folders</h3>
+      <span class="muted section-hint">
+        {cfg.mode === 'normal'
+          ? 'Home root (~) stays isolated for security; share specific subfolders below'
+          : 'Mounted in Normal mode only'}
+      </span>
+    </div>
+
+    <div class="cfg-stack">
+      {#each quickFolders.filter((q) => q.exists) as qf}
+        {@const enabled = isQuickFolderEnabled(qf)}
+        <div class="cfg-row">
+          <div class="cfg-lead">
+            <FolderOpen size={20} class="cfg-icon" aria-hidden="true" />
+            <div class="cfg-copy">
+              <strong>Shared {qf.label} Folder</strong>
+              <span class="muted">
+                Access <code>~/{qf.label}</code> inside ArchBoat at <code>{qf.container_path}</code>
+              </span>
+            </div>
+          </div>
+          <div class="cfg-control">
+            <button
+              type="button"
+              class="switch"
+              class:on={enabled}
+              role="switch"
+              aria-checked={enabled}
+              aria-label={`Share ${qf.label} folder`}
+              disabled={cfg.mode !== 'normal'}
+              onclick={() => toggleQuickFolder(qf)}
+            >
+              <span class="switch-thumb"></span>
+            </button>
+          </div>
+        </div>
+      {/each}
+
+      <div class="card folder-card">
+        <div class="folder-form">
+          <input id="host-path" bind:value={hostPath} placeholder="Host path (e.g. /home/user/Work)" aria-label="Host path" />
+          <input id="container-path" bind:value={containerPath} placeholder="Container path (e.g. /home/dev/Work)" aria-label="Container path" />
+          <label class="check-label" for="read-only">
+            <input type="checkbox" id="read-only" bind:checked={readOnly} /> Read-only
+          </label>
+          <button class="primary" onclick={addFolder} disabled={!hostPath.trim() || !containerPath.trim()}>
+            <Plus size={15} aria-hidden="true" /> Add
+          </button>
+        </div>
+        <div class="folder-list">
+          {#each cfg.shared_folders as f, i}
+            <div class="folder-row">
+              <span class="mono folder-path">{f.host_path} &rarr; {f.container_path} <span class="muted">({f.read_only ? 'ro' : 'rw'})</span></span>
+              <button class="danger" aria-label={`Remove shared folder ${f.host_path}`} onclick={() => removeFolder(i)}>
+                <Trash size={14} aria-hidden="true" /> Remove
+              </button>
+            </div>
+          {/each}
+          {#if cfg.shared_folders.length === 0}
+            <div class="muted empty">
+              <Folder size={14} aria-hidden="true" /> No shared folders configured.
+            </div>
+          {/if}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="notice">
+    <strong>Security Notice:</strong> ArchBoat is not a security sandbox; membership in the host
+    <code>docker</code> group is equivalent to <code>root</code> on the host.
+  </div>
 
   {#if showApply}
     <div class="modal-backdrop">
@@ -364,22 +732,34 @@
 
 <style>
   .page-head {
-    margin-bottom: 16px;
+    margin-bottom: 20px;
   }
 
-  .title-group {
+  .breadcrumb {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .crumb-root {
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .breadcrumb :global(.crumb-sep) {
+    color: var(--muted);
+    opacity: 0.7;
+  }
+
+  .breadcrumb :global(.crumb-icon) {
+    color: var(--accent);
   }
 
   h2 {
     margin: 0;
-    font-size: 24px;
-  }
-
-  .count {
-    font-size: 12px;
+    font-size: 22px;
   }
 
   .toolbar {
@@ -389,73 +769,242 @@
   .toolbar :global(button) {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
     white-space: nowrap;
   }
 
   .success-card {
     border-color: var(--accent);
+    padding: 10px 14px;
+    margin-bottom: 16px;
   }
 
-  .section {
-    margin-bottom: 24px;
+  .cfg-section {
+    margin-bottom: 26px;
   }
 
-  .section-head {
+  .section-head-row {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
-    padding: 0 4px 8px;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .section-head h3 {
-    margin: 0;
-    font-size: 13px;
-    letter-spacing: 0.02em;
-  }
-
-  .rows {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .row-item {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 280px);
-    align-items: center;
     gap: 12px;
-    padding: 12px 4px;
-    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+    margin-bottom: 8px;
   }
 
-  .row-text {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
+  .section-label {
+    margin: 0 0 8px 2px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.03em;
   }
 
-  .row-text strong {
-    font-size: 13px;
+  .section-head-row .section-label {
+    margin-bottom: 0;
   }
 
-  .row-text .muted {
+  .section-hint {
     font-size: 12px;
   }
 
-  .row-control {
+  .cfg-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .cfg-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 18px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    transition: border-color 140ms ease;
+  }
+
+  .cfg-row:hover {
+    border-color: #3d5673;
+  }
+
+  .cfg-lead {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .cfg-lead :global(.cfg-icon) {
+    color: var(--accent);
+    margin-top: 1px;
+    flex: none;
+  }
+
+  .cfg-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .cfg-copy label,
+  .cfg-copy strong {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .cfg-copy .muted {
+    font-size: 12px;
+  }
+
+  .cfg-copy code {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 11px;
+    color: var(--text);
+  }
+
+  .runtime-inline {
+    font-weight: 600;
+    color: #e3b341;
+  }
+
+  .runtime-inline.live {
+    color: #56d364;
+  }
+
+  .cfg-control {
     display: flex;
     align-items: center;
     justify-content: flex-end;
     gap: 8px;
-    min-width: 0;
+    flex: none;
   }
 
-  .row-control :global(input),
-  .row-control :global(select) {
-    width: 100%;
+  /* WinBoat-inspired right-aligned numeric box + unit suffix */
+  .unit-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .unit-input {
+    width: 68px;
+    min-height: 34px;
+    padding: 4px 10px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    font-size: 14px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-bottom: 2px solid #567396;
+    border-radius: 5px;
+    color: var(--text);
+  }
+
+  .unit-input.wide {
+    width: 110px;
+  }
+
+  .unit-input:focus {
+    outline: none;
+    border-color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+
+  .unit-label {
+    font-size: 13px;
+    color: var(--muted);
+    min-width: 40px;
+  }
+
+  .cfg-select {
+    min-width: 170px;
+    min-height: 34px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+  }
+
+  .cfg-select.compact {
+    min-width: 112px;
+  }
+
+  /* Pill toggle switch */
+  .switch {
+    position: relative;
+    width: 42px;
+    height: 24px;
+    min-height: 24px;
+    padding: 0;
+    border-radius: 999px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: background-color 150ms ease, border-color 150ms ease;
+  }
+
+  .switch.on {
+    background: rgba(112, 196, 255, 0.24);
+    border-color: var(--accent);
+  }
+
+  .switch-thumb {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: transform 150ms ease, background-color 150ms ease;
+  }
+
+  .switch.on .switch-thumb {
+    transform: translateX(18px);
+    background: var(--accent);
+  }
+
+  /* Stepper control (- 100 +) */
+  .stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .step-btn {
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+  }
+
+  .step-input {
+    width: 64px;
+    min-height: 32px;
+    padding: 4px 8px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-bottom: 2px solid #567396;
+    border-radius: 5px;
+    color: var(--text);
+  }
+
+  .step-input:focus {
+    outline: none;
+    border-color: var(--accent);
   }
 
   .folder-card {
@@ -499,6 +1048,10 @@
     gap: 12px;
     padding: 10px 4px;
     border-bottom: 1px solid var(--border);
+  }
+
+  .folder-row:last-child {
+    border-bottom: none;
   }
 
   .folder-path {
@@ -589,16 +1142,13 @@
       gap: 12px;
     }
 
-    .toolbar {
+    .cfg-row {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+
+    .cfg-control {
       width: 100%;
-    }
-
-    .row-item {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 8px;
-    }
-
-    .row-control {
       justify-content: flex-start;
     }
 

@@ -99,7 +99,20 @@ export interface DesktopConfig {
   custom_command: string[];
   enabled: boolean;
   resolution: string;
+  scale_percent: number;
   use_prime: boolean;
+}
+
+export interface HostResources {
+  total_ram_gb: number;
+  cpu_cores: number;
+}
+
+export interface QuickFolder {
+  label: string;
+  host_path: string;
+  container_path: string;
+  exists: boolean;
 }
 
 export interface Config {
@@ -110,6 +123,7 @@ export interface Config {
   shm_size: string;
   cpus: number | null;
   autostart: boolean;
+  app_scale_percent: number;
   max_snapshots: number;
   max_commit_layers: number;
   shared_folders: SharedFolder[];
@@ -271,6 +285,8 @@ export const api = {
     invoke<PackagesManifest>('install_reviewed_aur', { preview }),
   getLogs: (lines: number) => invoke<string[]>('get_logs', { lines }),
   getConfig: () => invoke<Config>('get_config'),
+  getHostResources: () => invoke<HostResources>('get_host_resources'),
+  listQuickFolders: () => invoke<QuickFolder[]>('list_quick_folders'),
   saveConfig: (cfg: Config) => invoke<void>('save_config', { cfg }),
   setAutostart: (enabled: boolean) => invoke<void>('set_autostart', { enabled }),
   sandboxListSnapshots: () => invoke<SandboxSnapshotInfo[]>('sandbox_list_snapshots'),
@@ -293,6 +309,8 @@ export const api = {
   desktopRestart: () => invoke<void>('desktop_restart'),
   desktopSetResolution: (resolution: string) =>
     invoke<void>('desktop_set_resolution', { resolution }),
+  desktopSetScale: (scalePercent: number) =>
+    invoke<number>('desktop_set_scale', { scalePercent }),
   desktopSetPrime: (usePrime: boolean) => invoke<void>('desktop_set_prime', { usePrime }),
   desktopInitialTab: () => invoke<'desktop' | 'dashboard'>('desktop_initial_tab'),
   desktopConnection: (onData: (data: ArrayBuffer) => void, onError: (reason: string) => void) => {

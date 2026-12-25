@@ -1129,6 +1129,7 @@ fn exec_internal(
         interactive_tty,
         detached,
         prime: prime && !isolated,
+        app_scale_percent: cfg.app_scale_percent,
         session: &session,
         has_xauth_file,
         exec_user,

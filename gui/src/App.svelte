@@ -25,13 +25,20 @@
   type Tab = (typeof pages)[number][0];
   let tab = $state<Tab>('dashboard');
   let desktopFullscreen = $state(false);
+  let containerName = $state('archboat');
+  let containerRunning = $state(false);
+  let containerExists = $state(false);
 
   onMount(async () => {
     try {
-      const [status, initialTab] = await Promise.all([
+      const [status, initialTab, cfg] = await Promise.all([
         api.getStatus(),
         api.desktopInitialTab().catch(() => 'dashboard' as const),
+        api.getConfig().catch(() => null),
       ]);
+      containerExists = status.container_exists;
+      containerRunning = status.container_running;
+      if (cfg) containerName = cfg.container_name;
       if (!status.container_exists) {
         tab = 'setup';
       } else if (initialTab === 'desktop') {
@@ -50,7 +57,16 @@
   {#if !(desktopFullscreen && tab === 'desktop')}
     <a class="skip" href="#content">Skip to content</a>
     <nav class="sidebar" aria-label="Primary">
-      <div class="brand"><img width="36" height="36" src="/archboat.svg" alt="" /><h1>ArchBoat</h1></div>
+      <div class="brand">
+        <img width="36" height="36" src="/archboat.svg" alt="" />
+        <div class="brand-meta">
+          <h1>ArchBoat</h1>
+          <span class="brand-status">
+            <span class="status-dot" class:live={containerRunning} class:stopped={containerExists && !containerRunning}></span>
+            {containerName}
+          </span>
+        </div>
+      </div>
       {#each pages as [id, name, Icon]}
         <button class="nav-btn" class:active={tab === id} class:bottom={id === 'settings'}
           aria-current={tab === id ? 'page' : undefined} aria-label={name} title={name}
@@ -58,6 +74,7 @@
           <Icon size={18} /><span>{name}</span>
         </button>
       {/each}
+      <div class="sidebar-footer">ArchBoat v0.1.0</div>
     </nav>
   {/if}
 
