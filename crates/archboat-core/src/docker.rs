@@ -349,7 +349,6 @@ pub fn build_run_args_with_security(
     validate_identifier("container_name", &spec.config.container_name)?;
     validate_identifier("home_volume", &spec.config.home_volume)?;
     validate_identifier("image_ref", spec.image_ref)?;
-    validate_identifier("shm_size", &spec.config.shm_size)?;
 
     let hardened = spec.config.mode.is_sandbox();
     let isolated = spec.config.mode == OperatingMode::Isolated;
@@ -357,12 +356,14 @@ pub fn build_run_args_with_security(
         validate_sandbox_config(&spec.config.sandbox)?;
     }
 
-    let mem_limit = if hardened {
+    let mem_limit = crate::config::normalize_memory_limit(if hardened {
         &spec.config.sandbox.memory_limit
     } else {
         &spec.config.memory_limit
-    };
-    validate_identifier("memory_limit", mem_limit)?;
+    });
+    let shm_size = crate::config::normalize_memory_limit(&spec.config.shm_size);
+    validate_identifier("memory_limit", &mem_limit)?;
+    validate_identifier("shm_size", &shm_size)?;
     let cpus = if hardened {
         spec.config.sandbox.cpus
     } else {
@@ -387,9 +388,9 @@ pub fn build_run_args_with_security(
         "--restart".to_string(),
         "no".to_string(),
         "--memory".to_string(),
-        mem_limit.clone(),
+        mem_limit,
         "--shm-size".to_string(),
-        spec.config.shm_size.clone(),
+        shm_size,
     ];
 
     if let Some(cpus_val) = cpus {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Copy, Plus, RefreshCw, ShieldCheck } from '@lucide/svelte';
-  import { api, type DoctorReport, type LifecycleStatus, type OperatingMode, type SetupProgress } from '../lib/api';
+  import { api, type DoctorReport, type HostResources, type LifecycleStatus, type OperatingMode, type SetupProgress } from '../lib/api';
 
   interface Props {
     onDone: () => void;
@@ -10,6 +10,7 @@
 
   let report = $state<DoctorReport | null>(null);
   let status = $state<LifecycleStatus | null>(null);
+  let host = $state<HostResources>({ total_ram_gb: 16, cpu_cores: 8 });
   let loading = $state(false);
   let creating = $state(false);
   let error = $state('');
@@ -17,19 +18,34 @@
   let progress = $state<SetupProgress | null>(null);
 
   // first-run options
-  let memoryLimit = $state('10g');
+  let memoryGb = $state<number>(10);
   let cpus = $state<number | null>(null);
   let mode = $state<OperatingMode>('normal');
+
+  function parseGb(raw: string): number {
+    const m = raw.trim().match(/^(\d+(?:\.\d+)?)\s*([gG][bB]?)?$/);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n >= 1) return Math.round(n * 2) / 2;
+    }
+    return 10;
+  }
 
   async function refresh() {
     loading = true;
     error = '';
     try {
-      const [r, s, cfg] = await Promise.all([api.getDoctorReport(), api.getStatus(), api.getConfig().catch(() => null)]);
+      const [r, s, cfg, h] = await Promise.all([
+        api.getDoctorReport(),
+        api.getStatus(),
+        api.getConfig().catch(() => null),
+        api.getHostResources().catch(() => ({ total_ram_gb: 16, cpu_cores: 8 })),
+      ]);
       report = r;
       status = s;
+      host = h;
       if (cfg) {
-        memoryLimit = cfg.memory_limit || memoryLimit;
+        memoryGb = parseGb(cfg.memory_limit || '10g');
         cpus = cfg.cpus ?? null;
         mode = cfg.mode ?? 'normal';
       }
@@ -45,14 +61,17 @@
     error = '';
     output = '';
     progress = { phase: 'starting', message: 'Starting setup...', percent: 2 };
+    const clampedGb = Math.min(Math.max(Number(memoryGb) || 10, 1), Math.max(host.total_ram_gb, 64));
+    const memLimit = `${Math.round(clampedGb * 2) / 2}g`;
     try {
-      output = await api.setupCreate(memoryLimit.trim() || '10g', cpus, mode, (p) => {
+      output = await api.setupCreate(memLimit, cpus, mode, (p) => {
         progress = p;
       });
       await refresh();
       onDone();
     } catch (e) {
       error = String(e);
+      progress = null;
     } finally {
       creating = false;
     }
@@ -103,21 +122,47 @@
     <div class="rows">
       <label class="row-item" for="setup-memory">
         <span class="row-text">
-          <strong>Memory limit</strong>
-          <span class="muted">Total container memory</span>
+          <strong>RAM Allocation</strong>
+          <span class="muted">Memory allocated to the container · Host: {host.total_ram_gb} GB</span>
         </span>
         <span class="row-control">
-          <input id="setup-memory" bind:value={memoryLimit} placeholder="10g" disabled={creating || (status?.container_exists ?? false)} />
+          <div class="unit-field">
+            <input
+              id="setup-memory"
+              type="number"
+              class="unit-input"
+              min="1"
+              max={Math.max(host.total_ram_gb, 64)}
+              step="1"
+              bind:value={memoryGb}
+              disabled={creating || (status?.container_exists ?? false)}
+            />
+            <span class="unit-label">GB</span>
+          </div>
         </span>
       </label>
 
       <label class="row-item" for="setup-cpus">
         <span class="row-text">
-          <strong>CPU limit</strong>
-          <span class="muted">Cores; empty uses the host</span>
+          <strong>CPU Cores</strong>
+          <span class="muted">Empty uses all {host.cpu_cores} host threads</span>
         </span>
         <span class="row-control">
-          <input type="number" id="setup-cpus" min="0.5" max="64" step="0.5" value={cpus ?? ''} oninput={(e) => { const v = e.currentTarget.value; cpus = v === '' ? null : Number(v); }} disabled={creating || (status?.container_exists ?? false)} />
+          <div class="unit-field">
+            <input
+              type="number"
+              id="setup-cpus"
+              class="unit-input"
+              min="0.5"
+              max={Math.max(host.cpu_cores, 64)}
+              step="0.5"
+              placeholder="Auto"
+              value={cpus ?? ''}
+              oninput={(e) => { const v = e.currentTarget.value; cpus = v === '' ? null : Number(v); }}
+              disabled={creating || (status?.container_exists ?? false)}
+            />
+            <span class="unit-label">Cores</span>
+          </div>
         </span>
       </label>
 
@@ -357,9 +402,40 @@
     min-width: 0;
   }
 
-  .row-control :global(input),
   .row-control :global(select) {
     width: 100%;
+  }
+
+  .unit-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .unit-input {
+    width: 72px;
+    min-height: 34px;
+    padding: 4px 10px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    font-size: 14px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-bottom: 2px solid #567396;
+    border-radius: 5px;
+    color: var(--text);
+  }
+
+  .unit-input:focus {
+    outline: none;
+    border-color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+
+  .unit-label {
+    font-size: 13px;
+    color: var(--muted);
+    min-width: 40px;
   }
 
   .isolated-hint {

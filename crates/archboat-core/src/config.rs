@@ -80,6 +80,37 @@ pub struct ValidatedFolder {
     pub sensitive_warning: Option<String>,
 }
 
+/// Normalize user-entered memory sizes for Docker (`"20"` -> `"20g"`, `"20GB"` -> `"20g"`, `"512MB"` -> `"512m"`).
+pub fn normalize_memory_limit(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "10g".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some(num) = compact.strip_suffix("gb") {
+        if is_positive_decimal(num) {
+            return format!("{num}g");
+        }
+    }
+    if let Some(num) = compact.strip_suffix("mb") {
+        if is_positive_decimal(num) {
+            return format!("{num}m");
+        }
+    }
+    if is_positive_decimal(&compact) {
+        return format!("{compact}g");
+    }
+    trimmed.to_string()
+}
+
+fn is_positive_decimal(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && s.bytes().filter(|&b| b == b'.').count() <= 1
+        && s.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
+}
+
 fn default_scale_percent() -> u16 {
     100
 }
@@ -449,6 +480,11 @@ mod tests {
         assert_eq!(format_scale_factor(175), "1.75");
         assert_eq!(format_scale_factor(200), "2");
         assert_eq!(format_scale_factor(75), "0.75");
+        assert_eq!(normalize_memory_limit("20"), "20g");
+        assert_eq!(normalize_memory_limit("20 GB"), "20g");
+        assert_eq!(normalize_memory_limit("512MB"), "512m");
+        assert_eq!(normalize_memory_limit("10g"), "10g");
+        assert_eq!(normalize_memory_limit(""), "10g");
     }
 
     #[test]

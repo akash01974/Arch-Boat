@@ -108,7 +108,8 @@ pub async fn setup_create(
             message: "Saving initial configuration...".into(),
             percent: 10,
         });
-        cfg.memory_limit = memory_limit.trim().to_string();
+        cfg.memory_limit = archboat_core::config::normalize_memory_limit(&memory_limit);
+        cfg.shm_size = archboat_core::config::normalize_memory_limit(&cfg.shm_size);
         cfg.cpus = cpus.filter(|v| v.is_finite() && *v > 0.0);
         cfg.mode = mode;
         if mode.is_sandbox() {
@@ -208,6 +209,9 @@ pub async fn apply_config_and_recreate(
         next.container_name = old.container_name.clone();
         next.image_name = old.image_name.clone();
         next.home_volume = old.home_volume.clone();
+        next.memory_limit = archboat_core::config::normalize_memory_limit(&next.memory_limit);
+        next.shm_size = archboat_core::config::normalize_memory_limit(&next.shm_size);
+        next.sandbox.memory_limit = archboat_core::config::normalize_memory_limit(&next.sandbox.memory_limit);
         next.app_scale_percent = archboat_core::config::normalize_app_scale(next.app_scale_percent);
         next.desktop.scale_percent = archboat_core::config::normalize_display_scale(next.desktop.scale_percent);
         next.save(&paths.config_file).map_err(|e| e.to_string())?;
@@ -573,6 +577,9 @@ pub async fn list_quick_folders() -> Result<Vec<QuickFolder>, String> {
 pub async fn save_config(mut cfg: Config) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (paths, old) = load_paths_and_cfg()?;
+        cfg.memory_limit = archboat_core::config::normalize_memory_limit(&cfg.memory_limit);
+        cfg.shm_size = archboat_core::config::normalize_memory_limit(&cfg.shm_size);
+        cfg.sandbox.memory_limit = archboat_core::config::normalize_memory_limit(&cfg.sandbox.memory_limit);
         cfg.app_scale_percent = archboat_core::config::normalize_app_scale(cfg.app_scale_percent);
         cfg.desktop.scale_percent = archboat_core::config::normalize_display_scale(cfg.desktop.scale_percent);
         if cfg.desktop != old.desktop {
