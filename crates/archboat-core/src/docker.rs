@@ -104,6 +104,7 @@ pub struct SnapshotImage {
     pub parent_id: String,
     pub created_at_epoch: i64,
     pub commit_count: usize,
+    pub size_bytes: u64,
     pub labels: BTreeMap<String, String>,
 }
 
@@ -902,6 +903,8 @@ struct RawImageInspect {
     repo_tags: Option<Vec<String>>,
     #[serde(rename = "Parent")]
     parent: Option<String>,
+    #[serde(rename = "Size", default)]
+    size: u64,
     #[serde(rename = "Config")]
     config: Option<RawContainerConfig>,
     #[serde(rename = "RootFS")]
@@ -1142,6 +1145,34 @@ pub fn remove_managed_volume(
     Ok(())
 }
 
+/// Parse a batched `docker image inspect <id1> <id2> ...` JSON array into [`SnapshotImage`]s.
+pub(crate) fn parse_snapshot_images_json(json: &str) -> Result<Vec<SnapshotImage>> {
+    let arr: Vec<RawImageInspect> =
+        serde_json::from_str(json).map_err(|e| ArchBoatError::Environment(e.to_string()))?;
+    let mut snapshots = Vec::with_capacity(arr.len());
+    for item in arr {
+        let labels = item.config.and_then(|c| c.labels).unwrap_or_default();
+        let created_at_epoch = labels
+            .get(LABEL_CREATED_AT)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let commit_count = labels
+            .get(LABEL_COMMIT_COUNT)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        snapshots.push(SnapshotImage {
+            id: item.id,
+            repo_tags: item.repo_tags.unwrap_or_default(),
+            parent_id: item.parent.unwrap_or_default(),
+            created_at_epoch,
+            commit_count,
+            size_bytes: item.size,
+            labels,
+        });
+    }
+    Ok(snapshots)
+}
+
 /// List all snapshot images (including `<none>:<none>` intermediate ones) matching ALL three labels.
 pub fn list_managed_snapshots(instance: &str, role: &str) -> Result<Vec<SnapshotImage>> {
     let raw_ids = DockerCli::run_capture(&[
@@ -1159,37 +1190,23 @@ pub fn list_managed_snapshots(instance: &str, role: &str) -> Result<Vec<Snapshot
     ])?;
 
     let mut seen = BTreeSet::new();
-    let mut snapshots = Vec::new();
+    let mut ids = Vec::new();
     for line in raw_ids.lines() {
         let id = line.trim();
-        if id.is_empty() || !seen.insert(id.to_string()) {
-            continue;
-        }
-        if let Some(json) = docker_inspect_json(ResourceKind::Image, id)? {
-            let mut arr: Vec<RawImageInspect> = serde_json::from_str(&json)
-                .map_err(|e| ArchBoatError::Environment(e.to_string()))?;
-            if let Some(item) = arr.pop() {
-                let labels = item.config.and_then(|c| c.labels).unwrap_or_default();
-                let created_at_epoch = labels
-                    .get(LABEL_CREATED_AT)
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0);
-                let commit_count = labels
-                    .get(LABEL_COMMIT_COUNT)
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
-                snapshots.push(SnapshotImage {
-                    id: item.id,
-                    repo_tags: item.repo_tags.unwrap_or_default(),
-                    parent_id: item.parent.unwrap_or_default(),
-                    created_at_epoch,
-                    commit_count,
-                    labels,
-                });
-            }
+        if !id.is_empty() && seen.insert(id.to_string()) {
+            ids.push(id.to_string());
         }
     }
-    Ok(snapshots)
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut args = Vec::with_capacity(ids.len() + 2);
+    args.push("image".to_string());
+    args.push("inspect".to_string());
+    args.extend(ids);
+    let json = DockerCli::run_capture(&args)?;
+    parse_snapshot_images_json(&json)
 }
 
 pub fn host_uname_node() -> String {
@@ -1684,5 +1701,18 @@ mod tests {
                 "expected desktop mount in mode {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_batched_snapshot_images_json_extracts_sizes_and_labels() {
+        let sample = r#"[
+            {"Id":"sha256:aaa","RepoTags":["archboat-snapshot:1-1"],"Parent":"sha256:base","Size":123456,"Config":{"Labels":{"archboat.managed":"true","archboat.commit_count":"1","archboat.created_at":"1700000001"}}},
+            {"Id":"sha256:bbb","RepoTags":[],"Parent":"sha256:aaa","Size":654321,"Config":{"Labels":{"archboat.managed":"true","archboat.commit_count":"2","archboat.created_at":"1700000002"}}}
+        ]"#;
+        let snaps = parse_snapshot_images_json(sample).unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].size_bytes, 123456);
+        assert_eq!(snaps[1].size_bytes, 654321);
+        assert_eq!(snaps[1].commit_count, 2);
     }
 }

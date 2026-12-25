@@ -161,7 +161,7 @@ pub fn collect_disk_metrics(cfg: &Config) -> DiskMetrics {
         .ok()
         .unwrap_or_default()
         .into_iter()
-        .map(|s| query_image_size_bytes(&s.id))
+        .map(|s| s.size_bytes)
         .sum();
 
     // Query volume size from `docker system df -v --format '{{json .}}'` if available.

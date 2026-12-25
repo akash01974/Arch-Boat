@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, Paths};
 use crate::docker::DockerCli;
-use crate::lifecycle::{exec_in_container, StartOptions};
+use crate::lifecycle::{exec_in_container, exec_in_started_container, StartOptions};
 use crate::logs::append_log;
 use crate::notify::notify_launch_failure;
 use crate::{ArchBoatError, Result};
@@ -405,7 +405,6 @@ pub fn launch_custom_app(
         .ok_or_else(|| ArchBoatError::Environment(format!("Custom app '{clean}' not found")))?;
     validate_custom_app(&app)?;
     let res: Result<()> = (|| {
-        let _ = crate::lifecycle::start(paths, cfg, start_opts)?;
         let mut cmd = app.exec_argv.clone();
         cmd.extend(extra_args.iter().cloned());
         let use_prime = prime_override || app.prime;
@@ -1423,7 +1422,7 @@ pub fn launch_app(
     let res: Result<()> = (|| {
         let clean_id = sanitize_app_id(app_id)?;
         // Keep exported desktop IDs ahead of custom shortcuts.
-        let _ = crate::lifecycle::start(paths, cfg, start_opts)?;
+        let session = crate::lifecycle::start(paths, cfg, start_opts)?;
         let container = find_container_app_by_id(paths, cfg, &clean_id);
         match container {
             Ok(app) => {
@@ -1433,7 +1432,7 @@ pub fn launch_app(
                 cmd.push(spec.program);
                 cmd.extend(spec.args);
                 cmd.extend(extra_args.iter().cloned());
-                let code = exec_in_container(paths, cfg, use_prime, true, start_opts, &cmd)?;
+                let code = exec_in_started_container(paths, cfg, session, use_prime, true, &cmd)?;
                 if code != 0 {
                     return Err(ArchBoatError::Environment(format!(
                         "container exec exited with status {code}"
@@ -1456,7 +1455,7 @@ pub fn launch_app(
                 let mut cmd = app.exec_argv.clone();
                 cmd.extend(extra_args.iter().cloned());
                 let use_prime = prime_override || app.prime;
-                let code = exec_in_container(paths, cfg, use_prime, true, start_opts, &cmd)?;
+                let code = exec_in_started_container(paths, cfg, session, use_prime, true, &cmd)?;
                 if code != 0 {
                     return Err(ArchBoatError::Environment(format!(
                         "container exec exited with status {code}"

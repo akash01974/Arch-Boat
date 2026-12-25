@@ -55,7 +55,7 @@ export interface DiskMetrics {
 
 export interface MetricsSnapshot {
   container: ContainerMetrics | null;
-  disk: DiskMetrics;
+  disk: DiskMetrics | null;
 }
 
 export interface SharedFolder {
@@ -245,7 +245,7 @@ function bridgeAction<T>(action: () => Promise<T>): Promise<T> {
 export const api = {
   getDoctorReport: () => invoke<DoctorReport>('get_doctor_report'),
   getStatus: () => invoke<LifecycleStatus>('get_status'),
-  getMetrics: () => invoke<MetricsSnapshot>('get_metrics'),
+  getMetrics: (includeDisk = true) => invoke<MetricsSnapshot>('get_metrics', { includeDisk }),
   lifecycleAction: (
     action: 'create' | 'start' | 'stop' | 'update' | 'rebuild' | 'destroy' | 'enter',
     confirmName?: string,

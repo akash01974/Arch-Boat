@@ -1167,6 +1167,17 @@ pub fn exec_in_container(
     exec_internal(paths, cfg, prime, false, detached, opts, cmd)
 }
 
+pub(crate) fn exec_in_started_container(
+    paths: &Paths,
+    cfg: &Config,
+    session: HostSession,
+    prime: bool,
+    detached: bool,
+    cmd: &[String],
+) -> Result<i32> {
+    exec_with_session(paths, cfg, session, prime, false, detached, cmd)
+}
+
 fn exec_internal(
     paths: &Paths,
     cfg: &Config,
@@ -1176,7 +1187,19 @@ fn exec_internal(
     opts: &StartOptions,
     cmd: &[String],
 ) -> Result<i32> {
-    let mut session = start(paths, cfg, opts)?;
+    let session = start(paths, cfg, opts)?;
+    exec_with_session(paths, cfg, session, prime, interactive_tty, detached, cmd)
+}
+
+fn exec_with_session(
+    paths: &Paths,
+    cfg: &Config,
+    mut session: HostSession,
+    prime: bool,
+    interactive_tty: bool,
+    detached: bool,
+    cmd: &[String],
+) -> Result<i32> {
     let isolated = cfg.mode == crate::security::OperatingMode::Isolated;
     let has_xauth_file = !isolated && refresh_xauth(&session, &paths.xauth_dir)?;
     let mut private_cmd = Vec::new();
@@ -1882,6 +1905,7 @@ mod tests {
             parent_id: parent.to_string(),
             created_at_epoch: ts,
             commit_count: commits,
+            size_bytes: 0,
             labels,
         }
     }

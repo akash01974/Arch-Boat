@@ -35,7 +35,7 @@ use crate::desktop_bridge::{self, DesktopBridgeState};
 #[derive(Debug, Serialize)]
 pub struct MetricsSnapshot {
     pub container: Option<ContainerMetrics>,
-    pub disk: DiskMetrics,
+    pub disk: Option<DiskMetrics>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,11 +83,12 @@ pub async fn get_status() -> Result<LifecycleStatus, String> {
 }
 
 #[tauri::command]
-pub async fn get_metrics() -> Result<MetricsSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn get_metrics(include_disk: Option<bool>) -> Result<MetricsSnapshot, String> {
+    let want_disk = include_disk.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
         let (_paths, cfg) = load_paths_and_cfg()?;
         let container = collect_container_metrics(&cfg.container_name).unwrap_or(None);
-        let disk = collect_disk_metrics(&cfg);
+        let disk = want_disk.then(|| collect_disk_metrics(&cfg));
         Ok(MetricsSnapshot { container, disk })
     })
     .await

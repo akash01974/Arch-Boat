@@ -21,28 +21,52 @@
   import { Monitor, Terminal, RefreshCw, Play, Plus, Square, Cpu, MemoryStick, HardDrive, ArrowUpCircle, Trash2 } from "@lucide/svelte";
   let confirmText = $state('');
 
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let polling = false;
+  let refreshing = false;
 
-  async function refresh() {
+  async function refresh(includeDisk = true) {
+    if (refreshing) return;
+    refreshing = true;
     try {
-      const [s, m, c] = await Promise.all([api.getStatus(), api.getMetrics(), api.getConfig()]);
+      const [s, m, c] = await Promise.all([
+        api.getStatus(),
+        api.getMetrics(includeDisk),
+        includeDisk || !cfg ? api.getConfig() : Promise.resolve(cfg),
+      ]);
       status = s;
-      metrics = m;
+      metrics = {
+        container: m.container,
+        disk: m.disk ?? metrics?.disk ?? null,
+      };
       cfg = c;
+      error = '';
     } catch (e) {
       error = String(e);
+    } finally {
+      refreshing = false;
     }
   }
 
+  function scheduleNext() {
+    if (!polling || document.visibilityState !== 'visible') return;
+    timer = setTimeout(async () => {
+      timer = null;
+      await refresh(false);
+      scheduleNext();
+    }, 3000);
+  }
+
   function startPolling() {
-    if (timer !== null || document.visibilityState !== 'visible') return;
-    refresh();
-    timer = setInterval(refresh, 3000);
+    if (polling || document.visibilityState !== 'visible') return;
+    polling = true;
+    void refresh(true).then(() => scheduleNext());
   }
 
   function stopPolling() {
+    polling = false;
     if (timer !== null) {
-      clearInterval(timer);
+      clearTimeout(timer);
       timer = null;
     }
   }
@@ -112,7 +136,7 @@
 
 <header class="between">
   <h2>Dashboard</h2>
-  <button onclick={refresh} disabled={busy}><RefreshCw size={16}/>Refresh</button>
+  <button onclick={() => refresh(true)} disabled={busy}><RefreshCw size={16}/>Refresh</button>
 </header>
 {#if error}<div class="error-banner" role="alert">{error}</div>{/if}
 {#if message}<p role="status">{message}</p>{/if}
